@@ -1,0 +1,48 @@
+[package]
+name = "charthub"
+version = "0.1.0"
+edition = "2021"
+description = "ChartHub —— 原生桌面行情图表工具（eframe/egui 自绘，行情数据为确定性 Mock）"
+license = "MIT"
+
+[dependencies]
+# eframe 0.37 默认启用 wgpu；wgpu-hal 30.x 与当前 windows crate 依赖树存在上游编译冲突，
+# 且本应用为纯 2D 自绘图表 —— 显式选择更轻的 glow（OpenGL）后端。
+# 未启用的特性：links（无超链接）、wayland/x11（仅 Linux 需要）、web_screen_reader（web 专属）、
+# system_fonts（我们自己打包了中文字体）、persistence（持久化由自研 JSON 完成）。
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+] }
+egui = "0.37"
+# Reqwest 仅为后续真实 TapeHub 行情接口预留（见 src/data/tapehub_http.rs），
+# 当前版本默认运行路径不会发出任何网络请求。
+# 为控制体积未启用 TLS 特性；接入真实 https 接口时追加 "native-tls"（Windows schannel）
+# 或 "rustls-tls" 即可。
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+csv = "1.3"
+# 通达信导出文件为 GBK 编码（无 BOM）；GB18030 是 GBK 的官方超集，导入时用它解码。
+encoding_rs = "0.8"
+# 仅需解析 / 格式化；“当前时间”用 std::time::SystemTime 获取，无需 clock 特性。
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+thiserror = "1"
+rfd = "0.15"
+directories = "5"
+
+[dev-dependencies]
+# 与 epaint 0.37 同款字体解析后端，用于内置字体对 UI 字符的覆盖测试。
+skrifa = "0.44"
+
+[profile.release]
+# 体积优先：完整 LTO + 单 codegen unit + 按体积优化 + 剥离符号 + panic 直接中止。
+# 注：panic = "abort" 仅影响 release 运行时；cargo 会自动对 test profile 强制 unwind。
+# 若后续觉得渲染性能不足，可把 opt-level 改回 "s" 或 "3"。
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+panic = "abort"
+strip = "symbols"
