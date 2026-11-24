@@ -3,7 +3,8 @@
 //! 导入支持三种格式（见 [`ImportFormat`]）：
 //! - 标准 CSV：`time,open,high,low,close,volume` 表头；
 //! - 通达信导出 TXT/XLS：GBK 编码、tab 分隔、两行头（标题 + 中文表头），
-//!   日期 `YYYY/MM/DD` 或盘中 `YYYY/MM/DD-HH:MM`；
+//!   日期 `YYYY/MM/DD` 或盘中 `YYYY/MM/DD-HH:MM`；数据行会在 6 个基础列后
+//!   附加数量不定的用户指标列（如 VOL.MAVOL/MACD），仅取前 6 列；
 //! - MT4/MT5 导出 CSV：无表头 `YYYY.MM.DD,HH:MM,开,高,低,收,量` 七列，
 //!   周期与品种从文件名后缀推断（如 `XAUUSDm1440` → XAUUSDm + 日线）。
 //!
@@ -14,11 +15,11 @@ use std::path::Path;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
 use thiserror::Error;
 
-use crate::data::mock_tapehub::fnv1a64;
-use crate::model::market::{Candle, IntervalId, UTC8_OFFSET_SECONDS};
+use crate::hash::fnv1a64;
+use crate::model::market::{Candle, IntervalId, TimePrecision, UTC8_OFFSET_SECONDS};
 
 // 标准表头 CSV 不在导入菜单分发路径中；保留为后续「图表数据导出再导入」的解析层
-//（见 IntervalId::ascii 的导出文件名约定），同 tapehub_http.rs 一样按预留层处理。
+//（见 IntervalId::ascii 的导出文件名约定）；保留该解析入口供后续导出再导入使用。
 #[allow(dead_code)]
 pub const EXPECTED_HEADER: [&str; 6] = ["time", "open", "high", "low", "close", "volume"];
 
@@ -65,6 +66,7 @@ impl ImportFormat {
 #[derive(Debug, Clone)]
 pub struct ImportedData {
     pub candles: Vec<Candle>,
+    pub time_precision: TimePrecision,
     /// 品种代码：通达信取标题行括号内（缺省退回文件名主干）；
     /// MT4 取文件名去掉尾部分钟数后缀（保留原大小写）。
     pub code: String,
@@ -149,7 +151,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<Candle>, CsvError> {
             high,
             low,
             close,
-            volume,
+            volume: Some(volume),
         };
         if !candle.is_valid() {
             return Err(CsvError::Row {
@@ -243,13 +245,14 @@ pub fn load_import_file(path: &Path, format: ImportFormat) -> Result<ImportedDat
     match format {
         ImportFormat::TdxTxt | ImportFormat::TdxXls => {
             let text = decode_text(&bytes, true);
-            let (candles, meta) = parse_tdx(&text)?;
+            let (candles, meta, time_precision) = parse_tdx(&text)?;
             // 标题行缺括号代码时退回文件名主干（如「999999」）。
             let (name, code) = meta
                 .map(|(name, code)| (Some(name), code))
                 .unwrap_or_else(|| (None, filename_stem(&filename).to_owned()));
             Ok(ImportedData {
                 candles,
+                time_precision,
                 code,
                 name,
                 interval: IntervalId::Custom,
@@ -261,6 +264,7 @@ pub fn load_import_file(path: &Path, format: ImportFormat) -> Result<ImportedDat
             let (code, interval) = mt_stem_meta(filename_stem(&filename));
             Ok(ImportedData {
                 candles,
+                time_precision: TimePrecision::DateTime,
                 code,
                 name: None,
                 interval,
@@ -277,13 +281,14 @@ fn filename_stem(filename: &str) -> &str {
         .unwrap_or(filename)
 }
 
-/// 本地文件解析产物：K线序列 + 可选（名称, 代码）元信息。
-pub type ParsedCandles = (Vec<Candle>, Option<(String, String)>);
+/// 本地文件解析产物：K线序列 + 可选（名称, 代码）元信息 + 原始时间精度。
+pub type ParsedCandles = (Vec<Candle>, Option<(String, String)>, TimePrecision);
 
-/// 解析通达信导出文本，返回（K线序列, (名称, 代码)）。
+/// 解析通达信导出文本，返回（K线序列, (名称, 代码), 原始时间精度）。
 ///
 /// 格式：第 1 行标题（如「上证指数 (999999)」），第 2 行中文表头，
-/// 数据行 tab 分隔 6 列；前两行行尾多一个 `\r`，字段带对齐空格、行尾多一个 tab。
+/// 数据行 tab 分隔至少 6 列（时间/开/高/低/收/量之后可带数量不定的用户指标列，
+/// 一律忽略）；前两行行尾多一个 `\r`，字段带对齐空格、行尾多一个 tab。
 pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
     if text.trim().is_empty() {
         return Err(CsvError::Empty);
@@ -303,6 +308,7 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
 
     let mut out: Vec<Candle> = Vec::new();
     let mut prev_time: Option<i64> = None;
+    let mut time_precision = TimePrecision::Date;
     for (offset, raw) in lines.enumerate() {
         let line_no = offset + 3; // 数据行从第 3 行开始计数
         let line = raw.trim();
@@ -312,29 +318,30 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
         if line.starts_with('#') {
             continue; // 文件尾元信息行（如「#数据来源:…」）
         }
-        let fields: Vec<&str> = line
-            .split('\t')
-            .map(str::trim)
-            .filter(|field| !field.is_empty())
-            .collect();
-        if fields.len() != 6 {
+        // 用户指标列数量不定，列数校验只能放宽为 ≥ 6；按位置取前 6 个基础列，
+        // 其后附加列（含中间的空指标列）与行尾多余 tab 一律忽略。
+        let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if fields.len() < 6 {
             return Err(CsvError::Row {
                 line: line_no,
                 message: format!(
-                    "通达信数据行应为 6 列（时间/开/高/低/收/量），实际为 {}",
+                    "通达信数据行至少应为 6 列（时间/开/高/低/收/量），实际为 {}",
                     fields.len()
                 ),
             });
         }
-        let time = parse_tdx_time(fields[0]).ok_or(CsvError::Row {
+        let (time, row_precision) = parse_tdx_time(fields[0]).ok_or(CsvError::Row {
             line: line_no,
             message: "时间无法解析，支持 YYYY/MM/DD 或 YYYY/MM/DD-HH:MM".to_owned(),
         })?;
-        let open = parse_num(fields.get(1).copied(), line_no, "开盘")?;
-        let high = parse_num(fields.get(2).copied(), line_no, "最高")?;
-        let low = parse_num(fields.get(3).copied(), line_no, "最低")?;
-        let close = parse_num(fields.get(4).copied(), line_no, "收盘")?;
-        let volume = parse_num(fields.get(5).copied(), line_no, "成交量")?;
+        if row_precision == TimePrecision::DateTime {
+            time_precision = TimePrecision::DateTime;
+        }
+        let open = parse_num(Some(fields[1]), line_no, "开盘")?;
+        let high = parse_num(Some(fields[2]), line_no, "最高")?;
+        let low = parse_num(Some(fields[3]), line_no, "最低")?;
+        let close = parse_num(Some(fields[4]), line_no, "收盘")?;
+        let volume = parse_num(Some(fields[5]), line_no, "成交量")?;
 
         let candle = Candle {
             time,
@@ -342,7 +349,7 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
             high,
             low,
             close,
-            volume,
+            volume: Some(volume),
         };
         validate_candle(candle, line_no)?;
         if let Some(prev) = prev_time {
@@ -360,7 +367,7 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
     if out.is_empty() {
         return Err(CsvError::Empty);
     }
-    Ok((out, meta))
+    Ok((out, meta, time_precision))
 }
 
 /// 从通达信标题行提取（名称, 代码），如「上证指数 (999999)」→ ("上证指数", "999999")；
@@ -376,16 +383,18 @@ fn tdx_title_meta(title: &str) -> Option<(String, String)> {
 }
 
 /// 通达信时间字段：`YYYY/MM/DD` 或盘中 `YYYY/MM/DD-HH:MM`；按 UTC+8 解释。
-fn parse_tdx_time(raw: &str) -> Option<i64> {
+fn parse_tdx_time(raw: &str) -> Option<(i64, TimePrecision)> {
     let s = raw.trim();
     for pattern in ["%Y/%m/%d-%H:%M", "%Y/%m/%d %H:%M"] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(s, pattern) {
-            return Some(ndt.and_utc().timestamp() - UTC8_OFFSET_SECONDS as i64);
+            let timestamp = ndt.and_utc().timestamp() - UTC8_OFFSET_SECONDS as i64;
+            return Some((timestamp, TimePrecision::DateTime));
         }
     }
     if let Ok(date) = NaiveDate::parse_from_str(s, "%Y/%m/%d") {
         let ndt = date.and_hms_opt(0, 0, 0)?;
-        return Some(ndt.and_utc().timestamp() - UTC8_OFFSET_SECONDS as i64);
+        let timestamp = ndt.and_utc().timestamp() - UTC8_OFFSET_SECONDS as i64;
+        return Some((timestamp, TimePrecision::Date));
     }
     None
 }
@@ -429,7 +438,7 @@ pub fn parse_mt4(text: &str) -> Result<Vec<Candle>, CsvError> {
             high,
             low,
             close,
-            volume,
+            volume: Some(volume),
         };
         validate_candle(candle, line_no)?;
         if let Some(prev) = prev_time {
@@ -576,6 +585,7 @@ mod tests {
         assert_eq!(data.code, "999999");
         assert_eq!(data.name.as_deref(), Some("上证指数"));
         assert_eq!(data.interval, IntervalId::Custom);
+        assert_eq!(data.time_precision, TimePrecision::Date);
         assert!(
             data.candles.len() > 400,
             "日线样本应有 400+ 根，实际 {}",
@@ -587,7 +597,7 @@ mod tests {
         assert_eq!(first.high, 3349.02);
         assert_eq!(first.low, 3304.59);
         assert_eq!(first.close, 3316.93);
-        assert_eq!(first.volume, 502417856.0);
+        assert_eq!(first.volume, Some(502417856.0));
     }
 
     #[test]
@@ -597,6 +607,7 @@ mod tests {
             ImportFormat::TdxTxt,
         )
         .expect("45分钟样本应导入成功");
+        assert_eq!(data.time_precision, TimePrecision::DateTime);
         assert_eq!(data.candles[0].time, utc8((2026, 8, 7), (10, 15, 0)));
         assert_eq!(data.candles[0].close, 3907.99);
     }
@@ -608,6 +619,47 @@ mod tests {
         let xls = load_import_file(&samples_path("999999/日/999999.xls"), ImportFormat::TdxXls)
             .expect("xls 伪 Excel 应按文本导入成功");
         assert_eq!(txt.candles, xls.candles);
+    }
+
+    #[test]
+    fn imports_tdx_sample_with_indicator_columns() {
+        // 通达信导出会附带用户指标列（VOL.MAVOL/MACD…，数量不定，且可能为空），
+        // 解析只取前 6 个基础列，列数校验放宽为 ≥ 6。
+        let data = load_import_file(&samples_path("159915/日/159915.txt"), ImportFormat::TdxTxt)
+            .expect("带指标列的日线样本应导入成功");
+        assert_eq!(data.code, "159915");
+        assert_eq!(data.name.as_deref(), Some("创业板ETF易方达"));
+        assert_eq!(data.interval, IntervalId::Custom);
+        let first = data.candles[0];
+        assert_eq!(first.time, utc8((2025, 3, 4), (0, 0, 0)));
+        assert_eq!(first.open, 2.131);
+        assert_eq!(first.high, 2.151);
+        assert_eq!(first.low, 2.120);
+        assert_eq!(first.close, 2.149);
+        assert_eq!(first.volume, Some(1075561600.0));
+        let last = data.candles.last().unwrap();
+        assert_eq!(last.time, utc8((2026, 11, 23), (0, 0, 0)));
+        assert_eq!(last.close, 2.252);
+
+        // xls 为同一份数据的 GBK 编码版本，解析结果应与 txt 完全一致。
+        let xls = load_import_file(&samples_path("159915/日/159915.xls"), ImportFormat::TdxXls)
+            .expect("带指标列的 xls 样本应导入成功");
+        assert_eq!(xls.code, data.code);
+        assert_eq!(xls.name, data.name);
+        assert_eq!(xls.candles, data.candles);
+    }
+
+    #[test]
+    fn rejects_tdx_row_with_too_few_columns() {
+        let text = "上证指数 (999999)\r\r\n时间\t开盘\t最高\t最低\t收盘\t成交量\r\r\n 2025/03/03\t 10\t 11\t 9\t 10.5\r\n";
+        let err = parse_tdx(text).expect_err("少于 6 列的数据行应失败");
+        match err {
+            CsvError::Row { line, message } => {
+                assert_eq!(line, 3);
+                assert!(message.contains("至少"), "提示应包含「至少」：{message}");
+            }
+            other => panic!("意外的错误类型：{other:?}"),
+        }
     }
 
     #[test]
@@ -624,8 +676,10 @@ mod tests {
     #[test]
     fn parses_tdx_fixture_with_double_cr_and_trailing_tab() {
         let text = "  上证指数 (600000)\r\r\n时间\t开盘\t最高\t最低\t收盘\t成交量\t\r\r\n 2025/03/03\t 10\t 11\t 9\t 10.5\t 100\t\r\n 2025/03/04\t 10.5\t 12\t 10\t 11\t 120\t\r\n";
-        let (candles, meta) = parse_tdx(text).expect("含 \\r\\r\\n 的样本应解析成功");
+        let (candles, meta, time_precision) =
+            parse_tdx(text).expect("含 \\r\\r\\n 的样本应解析成功");
         assert_eq!(meta, Some(("上证指数".to_owned(), "600000".to_owned())));
+        assert_eq!(time_precision, TimePrecision::Date);
         assert_eq!(candles.len(), 2);
         assert_eq!(candles[1].close, 11.0);
     }
@@ -639,10 +693,11 @@ mod tests {
         .expect("MT4 日线应导入成功");
         assert_eq!(daily.code, "XAUUSDm");
         assert_eq!(daily.interval, IntervalId::D1);
+        assert_eq!(daily.time_precision, TimePrecision::DateTime);
         assert_eq!(daily.name, None);
         assert_eq!(daily.candles[0].time, utc8((2022, 2, 13), (0, 0, 0)));
         assert_eq!(daily.candles[0].open, 1855.608);
-        assert_eq!(daily.candles[0].volume, 4308.0);
+        assert_eq!(daily.candles[0].volume, Some(4308.0));
 
         let m5 = load_import_file(&samples_path("XAUUSDm/XAUUSDm5.csv"), ImportFormat::Mt4Csv)
             .expect("MT4 5分钟应导入成功");

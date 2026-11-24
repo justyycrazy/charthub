@@ -79,10 +79,22 @@ pub enum PfError {
     EmptyData,
     #[error("价格数据包含非法数值")]
     NonFinitePrice,
+    #[error("数据源缺少成交量，无法绘制量数图")]
+    MissingVolume,
     #[error("箱格值必须是大于 0 的有限数值（0 或留空表示自动计算）")]
     InvalidBox(f64),
     #[error("无法计算 ATR({period})（数据不足或行情无波动），无法自动格值")]
     AtrUnavailable { period: usize },
+}
+
+pub fn validate_volume_number_data(candles: &[Candle]) -> Result<(), PfError> {
+    if candles.is_empty() {
+        return Err(PfError::EmptyData);
+    }
+    if candles.iter().any(|c| c.volume.is_none()) {
+        return Err(PfError::MissingVolume);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -221,7 +233,7 @@ pub fn compute_point_figure(
     }
     if candles
         .iter()
-        .any(|c| !(c.close.is_finite() && c.volume.is_finite()))
+        .any(|c| !(c.close.is_finite() && c.volume.is_none_or(|v| v.is_finite())))
     {
         return Err(PfError::NonFinitePrice);
     }
@@ -333,7 +345,7 @@ pub fn compute_point_figure(
                 tip_row = row;
             }
         }
-        bucket += bar.volume;
+        bucket += bar.volume.unwrap_or(0.0);
     }
 
     // 收尾：末列方向 = 最终趋势，冲刷余量入当前尖端桶。
@@ -351,7 +363,7 @@ pub fn compute_point_figure(
             .get(ci + 1)
             .map_or(last_bar, |c| c.start_bar.saturating_sub(1))
             .min(last_bar);
-        columns[ci].volume = candles[s..=e].iter().map(|b| b.volume).sum();
+        columns[ci].volume = candles[s..=e].iter().map(|b| b.volume.unwrap_or(0.0)).sum();
     }
 
     let mut min_level = i32::MAX;
@@ -423,6 +435,28 @@ impl PfSelection {
         let cols = (self.col1 - self.col0 + 1) as u64;
         let rows = (self.level1 - self.level0 + 1).max(0) as u64;
         cols * rows
+    }
+}
+
+/// 选区首尾格（拖拽起点 / 终点）的标记一致性：(测量上涨可用, 测量下跌可用)。
+///
+/// 首尾同为放置的 X（上涨）→ 测量下跌可用；同为放置的 O（下跌）→ 测量上涨可用；
+/// 标记不一致，或任一格未放置（空格）→ 双双禁用。
+pub fn selection_ends_match(
+    result: &PointFigureResult,
+    ends: ((usize, i32), (usize, i32)),
+) -> (bool, bool) {
+    let mark = |(c, level): (usize, i32)| -> Option<PfDirection> {
+        result
+            .columns
+            .get(c)
+            .and_then(|col| col.cell_dirs.get(&level))
+            .copied()
+    };
+    match (mark(ends.0), mark(ends.1)) {
+        (Some(PfDirection::Up), Some(PfDirection::Up)) => (false, true),
+        (Some(PfDirection::Down), Some(PfDirection::Down)) => (true, false),
+        _ => (false, false),
     }
 }
 
@@ -628,7 +662,7 @@ pub fn draw_pf(
         pos2(rect.max.x, rect.max.y - axis_h),
     );
 
-    let pane_h = if mode == PfMode::VolumeNumber && pf.volume_pane {
+    let pane_h = if mode == PfMode::VolumeNumber {
         VOL_PANE_H
     } else {
         0.0
@@ -647,6 +681,7 @@ pub fn draw_pf(
     let params_now = (pf.box_value.to_bits(), pf.reversal, pf.data_id);
     if pf.sel_params != Some(params_now) {
         pf.selection = None;
+        pf.selection_ends = None;
         pf.selection_anchor = None;
         pf.measurement = None;
         pf.sel_params = Some(params_now);
@@ -700,7 +735,7 @@ pub fn draw_pf(
             scroll.x -= d.x;
             scroll.y -= d.y;
         }
-        // 左键拖 = 框选（标记计数区）；量副图开启时副图区不发起。
+        // 左键拖 = 框选（标记计数区）；量数图模式下副图区不发起。
         if let Some(p) = resp.interact_pointer_pos() {
             let pane_top = view.max.y - pane_h;
             let in_grid = pane_h <= 0.0 || p.y < pane_top;
@@ -710,7 +745,9 @@ pub fn draw_pf(
             }
             if resp.dragged_by(PointerButton::Primary) {
                 if let Some(anchor) = pf.selection_anchor {
-                    pf.selection = Some(PfSelection::from_points(anchor, cell_at(p, scroll)));
+                    let end = cell_at(p, scroll);
+                    pf.selection = Some(PfSelection::from_points(anchor, end));
+                    pf.selection_ends = Some((anchor, end));
                     pf.measurement = None;
                 }
             }
@@ -719,6 +756,7 @@ pub fn draw_pf(
             // 单格选区放弃（范本：单格静默拒绝）。
             if pf.selection.is_some_and(|s| s.cell_count() <= 1) {
                 pf.selection = None;
+                pf.selection_ends = None;
             }
             pf.selection_anchor = None;
         }
@@ -746,6 +784,7 @@ pub fn draw_pf(
             // Esc 清除框选与测量。
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 pf.selection = None;
+                pf.selection_ends = None;
                 pf.selection_anchor = None;
                 pf.measurement = None;
             }
@@ -755,57 +794,60 @@ pub fn draw_pf(
     scroll.y = scroll.y.clamp(0.0, max_y);
     pf.scroll = scroll;
 
-    // ---- 右键菜单：测量上涨 / 测量下跌 / 清除测量 ----
+    // ---- 右键菜单：测量上涨 / 测量下跌 / 清除 ----
+    // 未框选格子时不调用 show，直接不响应右键（Popup 逐帧驱动，停止
+    // show 即关闭已弹出的菜单）。
     {
         let sel = pf.selection.filter(|s| s.cell_count() > 1);
-        let sel_valid = sel.is_some();
-        egui::Popup::context_menu(&resp).show(|ui| {
-            ui.set_min_width(128.0);
-            let mut close = false;
-            if let Some(sel) = sel {
-                if crate::ui::widgets::popup_menu_entry(ui, "测量上涨", false).clicked() {
+        // 首尾标记一致性：同为放置的 X 才可测量下跌，同为 O 才可测量上涨，
+        // 不一致（含空格）双双禁用。
+        let (up_ok, down_ok) = sel
+            .zip(pf.selection_ends)
+            .map(|(_, ends)| selection_ends_match(result, ends))
+            .unwrap_or((false, false));
+        if let Some(sel) = sel {
+            egui::Popup::context_menu(&resp).show(|ui| {
+                ui.set_min_width(128.0);
+                let mut close = false;
+                if crate::ui::widgets::popup_menu_entry_disabled(ui, "测量上涨", false, !up_ok)
+                    .clicked()
+                {
                     pf.measurement = measure_selection(result, sel, pf.reversal, true);
                     close = true;
                 }
-                if crate::ui::widgets::popup_menu_entry(ui, "测量下跌", false).clicked() {
+                if crate::ui::widgets::popup_menu_entry_disabled(ui, "测量下跌", false, !down_ok)
+                    .clicked()
+                {
                     pf.measurement = measure_selection(result, sel, pf.reversal, false);
                     close = true;
                 }
-            }
-            if sel_valid || pf.measurement.is_some() {
                 ui.separator();
-                if crate::ui::widgets::popup_menu_entry(ui, "清除测量", false).clicked() {
+                if crate::ui::widgets::popup_menu_entry(ui, "清除", false).clicked() {
                     pf.selection = None;
+                    pf.selection_ends = None;
                     pf.measurement = None;
                     close = true;
                 }
-            }
-            if !sel_valid && pf.measurement.is_none() {
-                ui.label(
-                    egui::RichText::new("框选格子后测量")
-                        .size(11.0)
-                        .color(pal::FAINT),
-                );
-            }
-            if close {
-                // 测量后自动滚动：目标行范围（不存在的目标钉到零价 / 顶行）垂直居中进视野。
-                if let Some(m) = pf.measurement.as_ref() {
-                    let levels: Vec<i32> = m
-                        .targets
-                        .iter()
-                        .map(|t| t.target_level.clamp(0, result.max_level))
-                        .collect();
-                    let hi = levels.iter().copied().max().unwrap_or(result.max_level);
-                    let lo = levels.iter().copied().min().unwrap_or(result.min_level);
-                    let r_hi = (result.max_level - hi) as f32;
-                    let r_lo = (result.max_level - lo) as f32;
-                    let ty = (PAD_TOP + (r_hi + r_lo + 1.0) * 0.5 * CELL_H - grid_view_h * 0.5)
-                        .clamp(0.0, max_y);
-                    pf.scroll = Vec2::new(pf.scroll.x, ty);
+                if close {
+                    // 测量后自动滚动：目标行范围（不存在的目标钉到零价 / 顶行）垂直居中进视野。
+                    if let Some(m) = pf.measurement.as_ref() {
+                        let levels: Vec<i32> = m
+                            .targets
+                            .iter()
+                            .map(|t| t.target_level.clamp(0, result.max_level))
+                            .collect();
+                        let hi = levels.iter().copied().max().unwrap_or(result.max_level);
+                        let lo = levels.iter().copied().min().unwrap_or(result.min_level);
+                        let r_hi = (result.max_level - hi) as f32;
+                        let r_lo = (result.max_level - lo) as f32;
+                        let ty = (PAD_TOP + (r_hi + r_lo + 1.0) * 0.5 * CELL_H - grid_view_h * 0.5)
+                            .clamp(0.0, max_y);
+                        pf.scroll = Vec2::new(pf.scroll.x, ty);
+                    }
+                    ui.close();
                 }
-                ui.close();
-            }
-        });
+            });
+        }
     }
 
     // ---- 可见范围 ----
@@ -825,7 +867,7 @@ pub fn draw_pf(
     let painter = ui.painter_at(view);
     // 网格属于点数图 / 量数图的固有呈现，始终绘制，且铺满整个视口：
     // 列 / 行范围不夹紧到内容边界，内容不足时网格向右 / 向下继续延伸
-    // （开启量副图时纵向以副图上沿为界）。
+    // （量数图模式下纵向以副图上沿为界）。
     let grid_stroke = crate::charts::grid_chart::stroke(1.0, pal::GRID);
     let gc0 = (((scroll.x - PAD_LEFT) / CELL_W).floor().max(0.0)) as usize;
     let gc1 = (((scroll.x + view.width() - PAD_LEFT) / CELL_W)
@@ -841,9 +883,12 @@ pub fn draw_pf(
     let gr1 = (((scroll.y + grid_view_h - PAD_TOP) / CELL_H)
         .ceil()
         .max(0.0)) as usize;
+    // 横向网格线只画到格子区下沿（量数图模式下即副图上沿）：ceil 行数
+    // 会带出一条残格横线落进副图区，看起来像多画了一行。
+    let grid_bottom = view.max.y - pane_h;
     for r in gr0..=gr1 {
         let y = view.min.y + PAD_TOP + r as f32 * CELL_H - scroll.y;
-        if y >= view.min.y && y <= view.max.y {
+        if y >= view.min.y && y <= grid_bottom {
             painter.line_segment([pos2(view.min.x, y), pos2(view.max.x, y)], grid_stroke);
         }
     }
@@ -901,17 +946,17 @@ pub fn draw_pf(
         );
     }
 
-    // 目标行是否可达（测量叠加判定）：可达行 = 视口可显示的行范围——
-    // 内容不足一屏时含内容下方的延伸行（滚动恒为 0，范围固定）；
-    // 内容满屏时只有内容行（滚动到不了延伸区）。高于最高行、低于
-    // 最低可达行 → 越界；目标价为负是另一类错误（行不存在且价格非法）。
+    // 目标行是否可达（测量叠加判定）：可达行 = 视口内的完整格子行
+    // （与价格轴标签同一判定）——内容不足一屏时含内容下方的延伸行
+    // （滚动恒为 0，范围固定），量数图模式下以副图上沿为界；内容满屏时
+    // 只有内容行（滚动到不了延伸区）。高于最高行、低于最低可达行 → 越界；
+    // 目标价为负是另一类错误（行不存在且价格非法）。
+    // 注意不能用含残格的 ceil 行数（gr1）：残格行画不出线与标签，
+    // 若视为可达会出现“既不绘制也不报越界”的静默区。
     let row_max = if max_y > 0.0 {
         rows.saturating_sub(1)
-    } else if pane_h > 0.0 {
-        // 副图上沿之上的完整格子行（与价格轴标签同一判定）。
-        (((grid_view_h - PAD_TOP) / CELL_H).floor() as usize).saturating_sub(1)
     } else {
-        gr1
+        (((grid_view_h - PAD_TOP) / CELL_H).floor() as usize).saturating_sub(1)
     };
     let target_no_row = |level: i32| {
         let row = result.max_level - level; // 行号：0 = 最高行
@@ -1249,7 +1294,7 @@ mod tests {
             high,
             low,
             close,
-            volume,
+            volume: Some(volume),
         }
     }
 
@@ -1335,20 +1380,42 @@ mod tests {
                     high: f[1],
                     low: f[2],
                     close: f[3],
-                    volume: f[4],
+                    volume: Some(f[4]),
                 })
             })
             .collect()
     }
 
     fn span_volume(bars: &[Candle], start: usize, end: usize) -> f64 {
-        bars[start..=end].iter().map(|b| b.volume).sum()
+        bars[start..=end]
+            .iter()
+            .map(|b| b.volume.unwrap_or(0.0))
+            .sum()
     }
 
     const AUTO: PointFigureParams = PointFigureParams {
         box_value: 0.0,
         reversal: 3,
     };
+
+    #[test]
+    fn missing_volume_is_preserved_for_price_columns_but_rejected_for_volume_numbers() {
+        let mut bars = scenario_a();
+        for bar in &mut bars {
+            bar.volume = None;
+        }
+        let result = compute_point_figure(&bars, BOX, 2).expect("价格点数图不依赖成交量");
+        assert_eq!(result.columns.len(), 3);
+        assert!(matches!(
+            validate_volume_number_data(&bars),
+            Err(PfError::MissingVolume)
+        ));
+    }
+
+    #[test]
+    fn complete_volume_passes_volume_number_validation() {
+        assert!(validate_volume_number_data(&scenario_a()).is_ok());
+    }
 
     #[test]
     fn seed_places_single_cell_at_first_high_box() {
@@ -1967,5 +2034,80 @@ mod tests {
         // 常规转向下目标 60 / 62 ≥ 0 → 不越界。
         let m2 = measure_selection(&result, sel, 3, false).expect("测量成功");
         assert!(!m2.out_of_range);
+    }
+
+    /// 混合方向格列：逐格按 (level, dir) 放置（首尾一致性测试用）。
+    fn cell_col_dirs(cells: &[(i32, PfDirection)]) -> PointFigureColumn {
+        let mut col = PointFigureColumn {
+            direction: PfDirection::Up,
+            start_level: cells[0].0,
+            end_level: cells[0].0,
+            time: String::new(),
+            start_bar: 0,
+            cell_dirs: HashMap::new(),
+            volume_by_level: HashMap::new(),
+            volume: 0.0,
+        };
+        for &(l, d) in cells {
+            col.cell_dirs.insert(l, d);
+            col.start_level = col.start_level.min(l);
+            col.end_level = col.end_level.max(l);
+        }
+        col
+    }
+
+    #[test]
+    fn selection_ends_match_gates_measure_directions() {
+        // 首尾同为 X（上涨）→ 测量下跌可用、测量上涨禁用。
+        let mut cols = filler(2);
+        cols.push(cell_col_dirs(&[(71, PfDirection::Up)]));
+        cols.push(cell_col_dirs(&[(71, PfDirection::Up)]));
+        let result = grid(cols);
+        assert_eq!(
+            selection_ends_match(&result, ((2, 71), (3, 71))),
+            (false, true)
+        );
+
+        // 首尾同为 O（下跌）→ 测量上涨可用、测量下跌禁用。
+        let mut cols = filler(2);
+        cols.push(cell_col_dirs(&[(71, PfDirection::Down)]));
+        cols.push(cell_col_dirs(&[(71, PfDirection::Down)]));
+        let result = grid(cols);
+        assert_eq!(
+            selection_ends_match(&result, ((2, 71), (3, 71))),
+            (true, false)
+        );
+
+        // 首尾标记不一致（X 与 O）→ 双双禁用。
+        let mut cols = filler(2);
+        cols.push(cell_col_dirs(&[(71, PfDirection::Up)]));
+        cols.push(cell_col_dirs(&[(71, PfDirection::Down)]));
+        let result = grid(cols);
+        assert_eq!(
+            selection_ends_match(&result, ((2, 71), (3, 71))),
+            (false, false)
+        );
+
+        // 终点落在未放置的空格（level70 无格子）→ 双双禁用。
+        let mut cols = filler(2);
+        cols.push(cell_col_dirs(&[(71, PfDirection::Up)]));
+        cols.push(cell_col_dirs(&[(71, PfDirection::Up)]));
+        let result = grid(cols);
+        assert_eq!(
+            selection_ends_match(&result, ((2, 71), (3, 70))),
+            (false, false)
+        );
+
+        // 同列混合方向（同行重复放格保留先到方向）：首 X 尾 O → 双双禁用。
+        let mut cols = filler(1);
+        cols.push(cell_col_dirs(&[
+            (71, PfDirection::Up),
+            (70, PfDirection::Down),
+        ]));
+        let result = grid(cols);
+        assert_eq!(
+            selection_ends_match(&result, ((1, 71), (1, 70))),
+            (false, false)
+        );
     }
 }

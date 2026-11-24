@@ -21,6 +21,7 @@ pub enum Icon {
     StarFilled,
     Gear,
     Plus,
+    Search,
     Close,
     Trash,
     ChevronLeft,
@@ -106,6 +107,17 @@ pub fn paint_icon(p: &egui::Painter, center: egui::Pos2, icon: Icon, color: Colo
                     stroke,
                 );
             }
+        }
+        Icon::Search => {
+            let lens = pos2(center.x - 1.5, center.y - 1.5);
+            p.circle_stroke(lens, 4.5, stroke);
+            p.line_segment(
+                [
+                    pos2(center.x + 2.0, center.y + 2.0),
+                    pos2(center.x + half, center.y + half),
+                ],
+                stroke,
+            );
         }
         Icon::Plus => {
             p.line_segment(
@@ -320,10 +332,17 @@ pub fn tool_button(
 
 /// 状态点（绿 = 可用，红 = 不可用），带无障碍 tooltip。
 pub fn status_dot(ui: &mut Ui, ok: bool, ok_text: &str, bad_text: &str) -> egui::Response {
+    status_dot_colored(
+        ui,
+        if ok { pal::DOWN } else { pal::UP },
+        if ok { ok_text } else { bad_text },
+    )
+}
+
+pub fn status_dot_colored(ui: &mut Ui, color: Color32, text: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), 4.0, if ok { pal::DOWN } else { pal::UP });
-    resp.on_hover_text(if ok { ok_text } else { bad_text })
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+    resp.on_hover_text(text)
 }
 
 /// 分节分隔线：上下各留 6px 边距，避免各节过于紧凑。
@@ -336,18 +355,30 @@ pub fn section_divider(ui: &mut Ui) {
 /// 弹出菜单条目：统一 110×24 透明按钮；选中项前带圆点并以强调色显示。
 /// 与 [`crate::ui::widgets::section_divider`] 配合的 `Popup::menu` 内容行。
 pub fn popup_menu_entry(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    let text = if selected {
-        RichText::new(format!("● {label}"))
-            .size(12.0)
-            .monospace()
-            .color(pal::ACCENT)
+    popup_menu_entry_disabled(ui, label, selected, false)
+}
+
+/// 弹出菜单条目（可选置灰）：`disabled` 为真时条目变暗且不可点击。
+pub fn popup_menu_entry_disabled(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    disabled: bool,
+) -> egui::Response {
+    let color = if disabled {
+        pal::FAINT
+    } else if selected {
+        pal::ACCENT
     } else {
-        RichText::new(format!("   {label}"))
-            .size(12.0)
-            .monospace()
-            .color(pal::TEXT)
+        pal::TEXT
     };
-    ui.add(
+    let prefix = if selected { "● " } else { "   " };
+    let text = RichText::new(format!("{prefix}{label}"))
+        .size(12.0)
+        .monospace()
+        .color(color);
+    ui.add_enabled(
+        !disabled,
         egui::Button::new(text)
             .fill(Color32::TRANSPARENT)
             .min_size(vec2(110.0, 24.0))

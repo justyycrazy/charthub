@@ -1,9 +1,7 @@
-//! 应用编排：状态流转、数据缓存、标签页、收藏、设置、CSV 后台任务与 Toast。
+//! 应用编排：状态流转、真实行情后台任务、标签页、收藏、设置、CSV 与 Toast。
 //!
-//! 设计要点：
 //! - 草稿（DraftConfig）与已应用配置（AppliedChart）严格分离；
-//! - Mock OHLCV 按缓存键复用，不在每帧重复生成；
-//! - 文件对话框与 CSV 读写全部在后台线程执行，通过 channel 送回 UI 线程；
+//! - 网络、文件对话框与 CSV 读写全部在后台线程执行，通过 channel 送回 UI 线程；
 //! - 点数列结果按（数据身份 + 箱格 + 反转 + 精度）缓存。
 
 use std::collections::HashMap;
@@ -11,18 +9,22 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use crate::charts::point_figure::{compute_point_figure, PointFigureParams, PointFigureResult};
-use crate::data::mock_tapehub::MockTapeHub;
-use crate::data::MarketProvider;
-use crate::model::favorite::{FavoriteChart, FavoriteStore};
+use crate::charts::point_figure::{
+    compute_point_figure, validate_volume_number_data, PointFigureParams, PointFigureResult,
+};
+use crate::data::tapehub_http::{
+    build_bars_request, BarsRequest, InstrumentCandidate, TapeHubBars, TapeHubError,
+    TapeHubHttpClient,
+};
+use crate::model::favorite::{FavoriteItem, FavoriteStore};
 use crate::model::market::{
-    now_ts, ts_date_utc8, AssetType, Candle, ChartType, Exchange, IntervalId, MarketSegment,
-    SourceId,
+    now_ts, ts_date_utc8, AssetType, ChartType, InstrumentRef, MarketSegment, SourceId,
+    TimePrecision,
 };
 use crate::model::settings::{self, Settings};
 use crate::state::{
-    infer_precision, AppliedChart, CandleView, DataKey, DraftConfig, PendingCsv, PfKey,
-    ProviderKind, Tab, Toast, ToastKind, MAX_TABS,
+    infer_precision, AppliedChart, CandleView, DraftConfig, PendingCsv, PfKey, ProviderKind, Tab,
+    Toast, ToastKind, MAX_TABS,
 };
 use crate::theme;
 use crate::ui::{
@@ -66,8 +68,47 @@ pub enum DialogOutcome {
     CsvPicked(Result<Option<PendingCsv>, String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapeHubStatus {
+    Checking,
+    Online,
+    Offline,
+}
+
+impl TapeHubStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checking => "正在检查连接",
+            Self::Online => "TapeHub 已连接",
+            Self::Offline => "TapeHub 连接失败",
+        }
+    }
+
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            Self::Checking => crate::theme::palette::WARN,
+            Self::Online => crate::theme::palette::DOWN,
+            Self::Offline => crate::theme::palette::UP,
+        }
+    }
+}
+
+struct MarketTask {
+    request_id: u64,
+    draft: DraftConfig,
+    request: BarsRequest,
+    quiet: bool,
+    rx: mpsc::Receiver<Result<TapeHubBars, TapeHubError>>,
+}
+
+struct ResolveTask {
+    request_id: u64,
+    query: String,
+    rx: mpsc::Receiver<Result<Vec<InstrumentCandidate>, TapeHubError>>,
+}
+
 pub struct ChartHubApp {
-    pub mock: MockTapeHub,
+    pub egui_ctx: egui::Context,
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub next_tab_id: u64,
@@ -75,6 +116,7 @@ pub struct ChartHubApp {
     pub favorites_query: String,
     /// TapeHub 数据通道单选状态（默认 auto）。
     pub tapehub_feed: &'static str,
+    pub tapehub_status: TapeHubStatus,
     pub settings: Settings,
     pub settings_sig: u64,
     pub nav: NavMode,
@@ -83,10 +125,24 @@ pub struct ChartHubApp {
     pub focus_settings_btn: bool,
     pub settings_btn_id: Option<egui::Id>,
     pub toasts: Vec<Toast>,
-    pub cache: HashMap<DataKey, Arc<Vec<Candle>>>,
     pub pf_cache: HashMap<PfKey, Arc<PointFigureResult>>,
     pub last_pf_error: Option<String>,
     pub dialog: Option<(DialogKind, mpsc::Receiver<DialogOutcome>)>,
+    market_tasks: HashMap<u64, MarketTask>,
+    next_market_request_id: u64,
+    instrument_tasks: HashMap<u64, ResolveTask>,
+    instrument_results: HashMap<u64, Vec<InstrumentRef>>,
+    next_instrument_request_id: u64,
+    /// 设置界面 TapeHub 地址输入框的草稿（失焦 / 点击测试时提交到设置）。
+    pub tapehub_url_draft: String,
+    /// 设置界面 X-Api-Key 输入框的草稿（失焦 / 点击验证时提交到设置）。
+    pub tapehub_api_key_draft: String,
+    /// 进行中的 TapeHub 连接测试（后台线程经 channel 回传结果）。
+    pub tapehub_test: Option<mpsc::Receiver<Result<(), String>>>,
+    tapehub_test_notify: bool,
+    /// 进行中的 X-Api-Key 验证。
+    pub tapehub_api_test: Option<mpsc::Receiver<Result<(), String>>>,
+    next_health_poll: Option<Instant>,
     pub settings_path: Option<PathBuf>,
     pub favorites_path: Option<PathBuf>,
 }
@@ -97,7 +153,13 @@ fn load_favorites(path: Option<&std::path::Path>) -> (FavoriteStore, Option<Stri
     };
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<FavoriteStore>(&text) {
-            Ok(store) => (store, None),
+            Ok(store) if store.version == crate::model::favorite::FAVORITE_STORE_VERSION => {
+                (store, None)
+            }
+            Ok(_) => (
+                FavoriteStore::with_defaults(),
+                Some("收藏版本不受支持，已回退到默认收藏".to_owned()),
+            ),
             Err(_) => (
                 FavoriteStore::with_defaults(),
                 Some("收藏文件损坏，已回退到默认收藏".to_owned()),
@@ -109,7 +171,6 @@ fn load_favorites(path: Option<&std::path::Path>) -> (FavoriteStore, Option<Stri
 
 impl ChartHubApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let _ = cc;
         let config_dir = directories::ProjectDirs::from("dev", "charthub", "ChartHub")
             .map(|dirs| dirs.config_dir().to_path_buf());
         let (settings_path, favorites_path, persist_note) = match &config_dir {
@@ -129,17 +190,23 @@ impl ChartHubApp {
         };
         let (settings, settings_note) = settings::load(settings_path.as_deref());
         let (favorites, favorites_note) = load_favorites(favorites_path.as_deref());
-        let mut mock = MockTapeHub::new();
-        mock.available = !settings.mock_tapehub_unavailable;
+        let tapehub_status = TapeHubStatus::Checking;
 
         let mut app = Self {
-            mock,
+            egui_ctx: cc.egui_ctx.clone(),
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
             favorites,
             favorites_query: String::new(),
             tapehub_feed: DEFAULT_TAPEHUB_FEED,
+            tapehub_status,
+            tapehub_url_draft: settings.tapehub_url.clone(),
+            tapehub_api_key_draft: settings.tapehub_api_key.clone(),
+            tapehub_test: None,
+            tapehub_test_notify: false,
+            tapehub_api_test: None,
+            next_health_poll: None,
             settings_sig: 0,
             settings,
             nav: NavMode::Charts,
@@ -148,10 +215,14 @@ impl ChartHubApp {
             focus_settings_btn: false,
             settings_btn_id: None,
             toasts: Vec::new(),
-            cache: HashMap::new(),
             pf_cache: HashMap::new(),
             last_pf_error: None,
             dialog: None,
+            market_tasks: HashMap::new(),
+            next_market_request_id: 1,
+            instrument_tasks: HashMap::new(),
+            instrument_results: HashMap::new(),
+            next_instrument_request_id: 1,
             settings_path,
             favorites_path,
         };
@@ -163,93 +234,29 @@ impl ChartHubApp {
         {
             app.push_toast(ToastKind::Info, "启动提示", Some(note));
         }
+        app.start_tapehub_probe(false, true);
         app
     }
 
     fn bootstrap_tabs(&mut self) {
-        let defaults = [
-            (
-                ChartType::Candlestick,
-                AssetType::Stock,
-                "600519",
-                IntervalId::D1,
-            ),
-            (
-                ChartType::PointFigure,
-                AssetType::Crypto,
-                "BTCUSDT",
-                IntervalId::M60,
-            ),
-            (
-                ChartType::VolumeNumber,
-                AssetType::Commodity,
-                "AU9999",
-                IntervalId::D1,
-            ),
-        ];
-        let (default_from, default_to) = crate::state::default_date_range();
-        for (chart_type, asset_type, code, interval) in defaults {
-            let draft = DraftConfig {
-                chart_type,
-                asset_type,
-                segment: MarketSegment::default_for(asset_type),
-                exchange: Exchange::default_exchange(MarketSegment::default_for(asset_type)),
-                provider: ProviderKind::TapeHub,
-                date_from: Some(default_from),
-                date_to: Some(default_to),
-                code: code.to_owned(),
-                interval,
-                pending_csv: None,
-            };
-            let tab = self.new_tab_obj(draft);
-            self.tabs.push(tab);
-        }
-        for index in 0..self.tabs.len() {
-            self.active = index;
-            let _ = self.apply_config(true);
-        }
+        let tab = self.new_tab_obj(DraftConfig::new());
+        self.tabs.push(tab);
         self.active = 0;
     }
 
     fn new_tab_obj(&mut self, draft: DraftConfig) -> Tab {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        Tab::new(id, draft, &self.settings)
+        Tab::new(id, draft)
     }
 
     // ------------------------------------------------------------------
     // 数据
     // ------------------------------------------------------------------
 
-    /// 获取（或生成并缓存）Mock OHLCV。通过 `MarketProvider` trait 调用，
-    /// 相同（品种, 周期, seed）命中缓存，不在每帧重复生成。
-    fn get_or_gen_candles(
-        &mut self,
-        asset: AssetType,
-        code: &str,
-        interval: IntervalId,
-        seed: u64,
-    ) -> Result<Arc<Vec<Candle>>, String> {
-        let key = DataKey {
-            instrument: code.to_owned(),
-            interval,
-            seed,
-        };
-        if let Some(hit) = self.cache.get(&key) {
-            return Ok(hit.clone());
-        }
-        let candles = self
-            .mock
-            .candles(asset, code, interval, seed)
-            .map_err(|e| e.to_string())?;
-        let arc = Arc::new(candles);
-        self.cache.insert(key, arc.clone());
-        Ok(arc)
-    }
-
     /// 点数列结果（带缓存；数据身份或参数变化时才重新计算）。
     pub fn pf_result_for_active(&mut self) -> Option<Arc<PointFigureResult>> {
-        let (data, box_value, reversal, precision) = {
+        let (data, box_value, reversal, precision, volume_number) = {
             let tab = &self.tabs[self.active];
             let applied = tab.applied.as_ref()?;
             if !matches!(
@@ -263,8 +270,15 @@ impl ChartHubApp {
                 tab.pf.box_value,
                 tab.pf.reversal,
                 applied.precision,
+                applied.chart_type == ChartType::VolumeNumber,
             )
         };
+        if volume_number {
+            if let Err(error) = validate_volume_number_data(&data) {
+                self.last_pf_error = Some(error.to_string());
+                return None;
+            }
+        }
         let key = PfKey {
             ptr: Arc::as_ptr(&data) as usize,
             len: data.len(),
@@ -272,14 +286,7 @@ impl ChartHubApp {
             reversal,
             precision,
         };
-        {
-            let tab = &mut self.tabs[self.active];
-            let data_id = (key.ptr, key.len);
-            if tab.pf.data_id != Some(data_id) {
-                tab.pf.data_id = Some(data_id);
-                tab.pf.scroll_to_latest = true;
-            }
-        }
+        self.tabs[self.active].pf.sync_view_key(key.clone());
         if let Some(hit) = self.pf_cache.get(&key) {
             self.last_pf_error = None;
             return Some(hit.clone());
@@ -311,87 +318,401 @@ impl ChartHubApp {
 
     pub fn apply_config(&mut self, quiet: bool) -> Result<(), String> {
         let draft = self.tabs[self.active].draft.clone();
-        let seed = self.tabs[self.active].refresh_seed;
-        let loaded_at = now_ts();
-        let outcome = (|| -> Result<AppliedChart, String> {
-            if let Some(csv) = &draft.pending_csv {
-                let precision = infer_precision(csv.candles.as_ref());
-                let data = crate::model::market::filter_by_date_range(
-                    csv.candles.clone(),
-                    draft.date_from,
-                    draft.date_to,
-                );
-                Ok(AppliedChart {
-                    source: SourceId::LocalCsv,
-                    provider: "Local",
-                    instrument_id: csv.code.clone(),
-                    display_code: csv.code.clone(),
-                    name: csv.name.clone().unwrap_or_else(|| csv.filename.clone()),
-                    market: "本地文件".to_owned(),
-                    segment: draft.segment,
-                    exchange: Exchange::default_exchange(draft.segment),
-                    chart_type: draft.chart_type,
-                    interval: csv.interval,
-                    precision,
-                    data,
-                    csv_file: Some(csv.filename.clone()),
-                    loaded_at,
-                })
-            } else {
-                let code = draft.normalized_code();
-                if code.is_empty() {
-                    return Err("请输入品种代码".to_owned());
-                }
-                if !self.mock.available() {
-                    return Err("TapeHub 数据源不可用".to_owned());
-                }
-                let info = self.mock.instrument(draft.asset_type, &code);
-                let display = MockTapeHub::display_code(draft.asset_type, &code);
-                let data = crate::model::market::filter_by_date_range(
-                    self.get_or_gen_candles(draft.asset_type, &code, draft.interval, seed)?,
-                    draft.date_from,
-                    draft.date_to,
-                );
-                Ok(AppliedChart {
-                    source: SourceId::TapeHub,
-                    provider: self.mock.id(),
-                    instrument_id: code,
-                    display_code: display,
-                    name: info.name,
-                    market: info.market,
-                    segment: draft.segment,
-                    exchange: Exchange::default_exchange(draft.segment),
-                    chart_type: draft.chart_type,
-                    interval: draft.interval,
-                    precision: info.precision,
-                    data,
-                    csv_file: None,
-                    loaded_at,
-                })
-            }
-        })();
+        if draft.pending_csv.is_some() {
+            self.apply_csv_config(draft, quiet)
+        } else {
+            self.start_market_fetch(draft, quiet)
+        }
+    }
 
-        match outcome {
-            Ok(applied) => {
-                let tab = &mut self.tabs[self.active];
-                tab.applied = Some(applied);
-                tab.candle = CandleView::from_settings(&self.settings);
-                tab.pf.volume_pane = self.settings.default_volume_pane;
-                tab.pf.data_id = None;
-                tab.pf.scroll_to_latest = true;
-                if !quiet {
-                    self.push_toast(ToastKind::Success, "已应用配置并绘图", None);
-                }
-                Ok(())
+    fn apply_csv_config(&mut self, draft: DraftConfig, quiet: bool) -> Result<(), String> {
+        let csv = draft.pending_csv.as_ref().expect("CSV 分支必有数据");
+        let precision = infer_precision(csv.candles.as_ref());
+        let data = crate::model::market::filter_by_date_range(
+            csv.candles.clone(),
+            draft.date_from,
+            draft.date_to,
+        );
+        let applied = AppliedChart {
+            source: SourceId::LocalCsv,
+            provider: "Local".to_owned(),
+            requested_provider: None,
+            asset_type: draft.asset_type,
+            display_code: csv.code.clone(),
+            name: csv.name.clone().unwrap_or_else(|| csv.filename.clone()),
+            segment: draft.segment,
+            exchange: draft.exchange,
+            chart_type: draft.chart_type,
+            interval: csv.interval,
+            date_from: draft.date_from,
+            date_to: draft.date_to,
+            precision,
+            data,
+            time_precision: csv.time_precision,
+            csv_file: Some(csv.filename.clone()),
+            loaded_at: now_ts(),
+            data_notice: None,
+        };
+        let tab = &mut self.tabs[self.active];
+        tab.applied = Some(applied);
+        tab.candle = CandleView::default();
+        tab.pf.data_id = None;
+        tab.pf.scroll_to_latest = true;
+        if !quiet {
+            self.push_toast(ToastKind::Success, "已应用配置并绘图", None);
+        }
+        Ok(())
+    }
+
+    fn start_market_fetch(&mut self, draft: DraftConfig, quiet: bool) -> Result<(), String> {
+        let tab = &self.tabs[self.active];
+        if tab.market_request.is_some() {
+            return Err("当前标签已有行情请求进行中".to_owned());
+        }
+        let tab_id = tab.id;
+        if let Some(message) = draft.market_selection_error() {
+            let message = message.to_owned();
+            if !quiet {
+                self.push_toast(ToastKind::Error, "无法应用配置", Some(message.clone()));
             }
+            return Err(message);
+        }
+        let request = build_bars_request(
+            self.tapehub_feed,
+            draft.asset_type.expect("选择完整性已校验"),
+            draft.segment,
+            draft.exchange,
+            &draft.code,
+            draft.interval.expect("周期完整性已校验"),
+            (draft.date_from, draft.date_to),
+        )
+        .map_err(|e| e.to_string());
+        let request = match request {
+            Ok(request) => request,
             Err(message) => {
                 if !quiet {
                     self.push_toast(ToastKind::Error, "无法应用配置", Some(message.clone()));
                 }
-                Err(message)
+                return Err(message);
+            }
+        };
+        let request_id = self.next_market_request_id;
+        self.next_market_request_id = self.next_market_request_id.wrapping_add(1);
+        let url = self.settings.tapehub_url.clone();
+        let api_key = self.settings.tapehub_api_key.clone();
+        let timeout_seconds = self.settings.tapehub_timeout_seconds;
+        let thread_request = request.clone();
+        let ctx = self.egui_ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = TapeHubHttpClient::new(url, &api_key)
+                .and_then(|client| client.fetch_candles(&thread_request, timeout_seconds));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.tabs[self.active].market_request = Some(request_id);
+        self.market_tasks.insert(
+            tab_id,
+            MarketTask {
+                request_id,
+                draft,
+                request: request.clone(),
+                quiet,
+                rx,
+            },
+        );
+        if !quiet {
+            self.push_toast(
+                ToastKind::Info,
+                "正在获取 TapeHub 数据",
+                Some(request.instrument),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn market_loading_current(&self) -> bool {
+        self.tabs[self.active].market_request.is_some()
+    }
+
+    fn poll_market_tasks(&mut self) {
+        let tab_ids: Vec<u64> = self.market_tasks.keys().copied().collect();
+        for tab_id in tab_ids {
+            let Some(task) = self.market_tasks.get(&tab_id) else {
+                continue;
+            };
+            match task.rx.try_recv() {
+                Ok(result) => {
+                    let task = self.market_tasks.remove(&tab_id).expect("任务刚刚仍存在");
+                    self.finish_market_task(tab_id, task, result);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let task = self.market_tasks.remove(&tab_id).expect("任务刚刚仍存在");
+                    self.clear_market_request(tab_id, task.request_id);
+                    self.tapehub_status = TapeHubStatus::Offline;
+                    if !task.quiet {
+                        self.push_toast(ToastKind::Error, "行情后台任务异常退出", None);
+                    }
+                }
             }
         }
     }
+
+    fn finish_market_task(
+        &mut self,
+        tab_id: u64,
+        task: MarketTask,
+        result: Result<TapeHubBars, TapeHubError>,
+    ) {
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if self.tabs[tab_index].market_request != Some(task.request_id) {
+            return;
+        }
+        self.tabs[tab_index].market_request = None;
+        match result {
+            Ok(result) => {
+                self.tapehub_status = TapeHubStatus::Online;
+                let request = task.request;
+                let draft = task.draft;
+                let requested_provider = request.provider.clone();
+                let provider = if result.variant.is_empty() || result.variant == result.provider {
+                    result.provider.clone()
+                } else {
+                    format!("{} / {}", result.provider, result.variant)
+                };
+                let mut notices = result.warnings.clone();
+                if result.partial {
+                    notices.insert(0, "数据可能不完整".to_owned());
+                }
+                let count = result.candles.len();
+                let loaded_at = chrono::DateTime::parse_from_rfc3339(&result.received_at)
+                    .map(|time| time.timestamp())
+                    .unwrap_or_else(|_| now_ts());
+                let applied = AppliedChart {
+                    source: SourceId::TapeHub,
+                    provider: provider.clone(),
+                    requested_provider: Some(requested_provider),
+                    asset_type: draft.asset_type,
+                    display_code: result.instrument.clone(),
+                    name: result.instrument,
+                    segment: draft.segment,
+                    exchange: draft.exchange,
+                    chart_type: draft.chart_type,
+                    interval: draft.interval.expect("周期完整性已校验"),
+                    date_from: draft.date_from,
+                    date_to: draft.date_to,
+                    precision: infer_precision(&result.candles),
+                    data: Arc::new(result.candles),
+                    time_precision: TimePrecision::DateTime,
+                    csv_file: None,
+                    loaded_at,
+                    data_notice: if notices.is_empty() {
+                        None
+                    } else {
+                        Some(notices.join("；"))
+                    },
+                };
+                let tab = &mut self.tabs[tab_index];
+                tab.applied = Some(applied);
+                tab.candle = CandleView::default();
+                tab.pf.data_id = None;
+                tab.pf.scroll_to_latest = true;
+                if !task.quiet {
+                    self.push_toast(
+                        ToastKind::Success,
+                        "TapeHub 数据已加载",
+                        Some(format!("{} · {count} 根 K 线", provider)),
+                    );
+                }
+            }
+            Err(error) => {
+                self.tapehub_status = match &error {
+                    TapeHubError::Client(_) | TapeHubError::Request(_) => TapeHubStatus::Offline,
+                    _ => TapeHubStatus::Online,
+                };
+                if !task.quiet {
+                    self.push_toast(
+                        ToastKind::Error,
+                        "TapeHub 数据加载失败",
+                        Some(format!("{} · {}", task.request.instrument, error)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn clear_market_request(&mut self, tab_id: u64, request_id: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            if tab.market_request == Some(request_id) {
+                tab.market_request = None;
+            }
+        }
+    }
+
+    pub fn instrument_resolving_current(&self) -> bool {
+        self.tabs[self.active].instrument_request.is_some()
+    }
+
+    pub fn instrument_candidates_current(&self) -> &[InstrumentRef] {
+        self.instrument_results
+            .get(&self.tabs[self.active].id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn clear_instrument_candidates(&mut self) {
+        let tab_id = self.tabs[self.active].id;
+        self.instrument_results.remove(&tab_id);
+    }
+
+    pub fn start_instrument_resolve(&mut self) {
+        let tab = &self.tabs[self.active];
+        if tab.instrument_request.is_some() {
+            self.push_toast(ToastKind::Info, "已有品种查询进行中", None);
+            return;
+        }
+        let query = tab.draft.code.clone();
+        if query.is_empty() {
+            self.push_toast(ToastKind::Info, "请输入品种代码", None);
+            return;
+        }
+        let tab_id = tab.id;
+        self.instrument_results.remove(&tab_id);
+        let request_id = self.next_instrument_request_id;
+        self.next_instrument_request_id = self.next_instrument_request_id.wrapping_add(1);
+        let url = self.settings.tapehub_url.clone();
+        let api_key = self.settings.tapehub_api_key.clone();
+        let thread_query = query.clone();
+        let ctx = self.egui_ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = TapeHubHttpClient::new(url, &api_key)
+                .and_then(|client| client.resolve_instruments(&thread_query));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.tabs[self.active].instrument_request = Some(request_id);
+        self.instrument_tasks.insert(
+            tab_id,
+            ResolveTask {
+                request_id,
+                query,
+                rx,
+            },
+        );
+    }
+
+    pub fn apply_instrument_selection(&mut self, selection: InstrumentRef) {
+        let tab_id = self.tabs[self.active].id;
+        let Some(symbol) = selection.symbol().map(str::to_owned) else {
+            self.push_toast(ToastKind::Error, "候选标准代码无效", None);
+            return;
+        };
+        let projected = selection.chart_selection();
+        let draft = &mut self.tabs[self.active].draft;
+        draft.set_code(&symbol);
+        let selection_error = match projected {
+            Ok(projected) => {
+                draft.asset_type = Some(projected.asset);
+                draft.segment = projected.segment;
+                draft.exchange = Some(projected.exchange);
+                None
+            }
+            Err(error) => {
+                draft.asset_type = None;
+                draft.segment = None;
+                draft.exchange = None;
+                Some(error.to_string())
+            }
+        };
+        self.instrument_results.remove(&tab_id);
+        if let Some(error) = selection_error {
+            self.push_toast(ToastKind::Info, "请补充品种选择", Some(error));
+        }
+    }
+
+    fn poll_instrument_tasks(&mut self) {
+        let tab_ids: Vec<u64> = self.instrument_tasks.keys().copied().collect();
+        for tab_id in tab_ids {
+            let Some(task) = self.instrument_tasks.get(&tab_id) else {
+                continue;
+            };
+            match task.rx.try_recv() {
+                Ok(result) => {
+                    let task = self
+                        .instrument_tasks
+                        .remove(&tab_id)
+                        .expect("任务刚刚仍存在");
+                    self.finish_instrument_task(tab_id, task, result);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let task = self
+                        .instrument_tasks
+                        .remove(&tab_id)
+                        .expect("任务刚刚仍存在");
+                    self.clear_instrument_request(tab_id, task.request_id);
+                    self.tapehub_status = TapeHubStatus::Offline;
+                    self.push_toast(ToastKind::Error, "品种查询后台任务异常退出", None);
+                }
+            }
+        }
+    }
+
+    fn finish_instrument_task(
+        &mut self,
+        tab_id: u64,
+        task: ResolveTask,
+        result: Result<Vec<InstrumentCandidate>, TapeHubError>,
+    ) {
+        let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if self.tabs[tab_index].instrument_request != Some(task.request_id) {
+            return;
+        }
+        self.tabs[tab_index].instrument_request = None;
+        if self.tabs[tab_index].draft.code != task.query {
+            return;
+        }
+        match result {
+            Ok(candidates) => {
+                self.tapehub_status = TapeHubStatus::Online;
+                let selections: Vec<InstrumentRef> = candidates
+                    .iter()
+                    .filter_map(InstrumentCandidate::instrument_ref)
+                    .collect();
+                if selections.is_empty() {
+                    self.push_toast(ToastKind::Info, "未找到可用的品种候选", None);
+                } else {
+                    self.instrument_results.insert(tab_id, selections);
+                }
+            }
+            Err(error) => {
+                self.tapehub_status = match &error {
+                    TapeHubError::Client(_) | TapeHubError::Request(_) => TapeHubStatus::Offline,
+                    _ => TapeHubStatus::Online,
+                };
+                self.push_toast(
+                    ToastKind::Error,
+                    "TapeHub 品种查询失败",
+                    Some(error.to_string()),
+                );
+            }
+        }
+    }
+
+    fn clear_instrument_request(&mut self, tab_id: u64, request_id: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            if tab.instrument_request == Some(request_id) {
+                tab.instrument_request = None;
+            }
+        }
+    }
+
     // 标签页
     // ------------------------------------------------------------------
 
@@ -413,17 +734,27 @@ impl ChartHubApp {
             self.push_toast(ToastKind::Info, "标签数量已达上限（6 个）", None);
             return;
         }
-        let asset = self.tabs[self.active].draft.asset_type;
-        let tab = self.new_tab_obj(DraftConfig::new(asset));
+        let tab = self.new_tab_obj(DraftConfig::new());
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
     }
 
     pub fn close_tab(&mut self, index: usize) {
-        if self.tabs.len() <= 1 || index >= self.tabs.len() {
+        if index >= self.tabs.len() || !self.tabs[index].can_close(self.tabs.len()) {
             return;
         }
+        let is_only = self.tabs.len() == 1;
+        let tab_id = self.tabs[index].id;
+        self.market_tasks.remove(&tab_id);
+        self.instrument_tasks.remove(&tab_id);
+        self.instrument_results.remove(&tab_id);
         self.tabs.remove(index);
+        if is_only {
+            let tab = self.new_tab_obj(DraftConfig::new());
+            self.tabs.push(tab);
+            self.active = 0;
+            return;
+        }
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if index < self.active {
@@ -440,12 +771,32 @@ impl ChartHubApp {
             self.push_toast(ToastKind::Info, "当前标签尚未应用配置", None);
             return;
         };
-        let fav = FavoriteChart {
-            source: applied.source,
-            instrument_id: applied.instrument_id.clone(),
+        if applied.source != SourceId::TapeHub {
+            self.push_toast(ToastKind::Info, "本地文件不支持收藏", None);
+            return;
+        }
+        let (Some(asset), Some(exchange)) = (applied.asset_type, applied.exchange) else {
+            self.push_toast(ToastKind::Error, "收藏配置不完整", None);
+            return;
+        };
+        let date =
+            |date: Option<chrono::NaiveDate>| date.map(|date| date.format("%Y-%m-%d").to_string());
+        let favorite = FavoriteItem {
+            instrument: applied.display_code.clone(),
+            provider: applied.provider.clone(),
+            feed: applied
+                .requested_provider
+                .clone()
+                .unwrap_or_else(|| DEFAULT_TAPEHUB_FEED.to_owned()),
+            asset,
+            segment: applied.segment,
+            exchange,
+            interval: applied.interval,
+            date_from: date(applied.date_from),
+            date_to: date(applied.date_to),
         };
         let describe = applied.name.clone();
-        if self.favorites.toggle(fav) {
+        if self.favorites.toggle(favorite) {
             self.push_toast(ToastKind::Success, "已收藏", Some(describe));
         } else {
             self.push_toast(ToastKind::Info, "已取消收藏", Some(describe));
@@ -453,62 +804,89 @@ impl ChartHubApp {
         self.persist_favorites();
     }
 
-    pub fn remove_favorite(&mut self, fav: &FavoriteChart) {
-        let describe = fav.instrument_id.clone();
+    pub fn remove_favorite(&mut self, fav: &FavoriteItem) {
+        let describe = fav.instrument.clone();
         self.favorites.remove(fav);
         self.persist_favorites();
         self.push_toast(ToastKind::Info, "已删除收藏", Some(describe));
     }
 
-    /// 点击收藏条目：只载入图表类型、品种与默认周期到草稿（主图不变）。
-    /// 数据资产行：切换数据资产类型。
-    /// 换类型时清空代码、重置为该类型默认周期，并把子市场段重置为默认档。
+    /// 切换资产保留代码，只重置下级选择；无分段的资产直接使用 GLOBAL。
     pub fn select_data_asset(&mut self, asset: AssetType) {
-        let tab = &mut self.tabs[self.active];
-        if tab.draft.asset_type != asset {
-            tab.draft.code.clear();
-            tab.draft.interval = IntervalId::default_for(asset);
-            tab.draft.asset_type = asset;
-        }
-        let segment = MarketSegment::default_for(asset);
-        tab.draft.segment = segment;
-        tab.draft.exchange = Exchange::default_exchange(segment);
+        self.tabs[self.active].draft.select_asset(asset);
+        self.clear_instrument_candidates();
     }
 
-    /// 子市场段：切换段并同步默认交易所。
+    /// 选择市场分段后，交易所仍需用户显式选择。
     pub fn select_segment(&mut self, segment: MarketSegment) {
         let tab = &mut self.tabs[self.active];
+        if tab.draft.segment == Some(segment) {
+            return;
+        }
         tab.draft.segment = Some(segment);
-        tab.draft.exchange = Exchange::default_exchange(Some(segment));
+        tab.draft.exchange = None;
+        self.clear_instrument_candidates();
     }
 
-    pub fn load_favorite(&mut self, fav: &FavoriteChart) {
-        let fallback = self.tabs[self.active].draft.asset_type;
-        let asset = MockTapeHub::asset_of(&fav.instrument_id).unwrap_or(fallback);
-        let segment = MarketSegment::default_for(asset);
+    pub fn load_favorite(&mut self, fav: &FavoriteItem) {
+        let Some(symbol) = fav.symbol().map(str::to_owned) else {
+            self.push_toast(ToastKind::Error, "收藏标准代码无效", None);
+            return;
+        };
+        let (date_from, date_to) = match fav.date_range() {
+            Ok(dates) => dates,
+            Err(message) => {
+                self.push_toast(ToastKind::Error, "收藏日期无效", Some(message));
+                return;
+            }
+        };
+        let provider = fav
+            .provider
+            .split(" / ")
+            .next()
+            .unwrap_or(&fav.provider)
+            .trim();
+        let feed = TAPEHUB_FEEDS
+            .iter()
+            .copied()
+            .find(|feed| feed.eq_ignore_ascii_case(provider))
+            .or_else(|| {
+                TAPEHUB_FEEDS
+                    .iter()
+                    .copied()
+                    .find(|feed| feed.eq_ignore_ascii_case(&fav.feed))
+            });
+        let Some(feed) = feed else {
+            self.push_toast(
+                ToastKind::Error,
+                "收藏 Provider 不受支持",
+                Some(fav.provider.clone()),
+            );
+            return;
+        };
+
+        let tab_id = self.tabs[self.active].id;
+        self.market_tasks.remove(&tab_id);
+        self.instrument_tasks.remove(&tab_id);
+        self.instrument_results.remove(&tab_id);
+        let chart_type = self.tabs[self.active].draft.chart_type;
+        let mut draft = DraftConfig::new();
+        draft.chart_type = chart_type;
+        draft.asset_type = Some(fav.asset);
+        draft.segment = fav.segment;
+        draft.exchange = Some(fav.exchange);
+        draft.set_code(&symbol);
+        draft.interval = Some(fav.interval);
+        draft.date_from = date_from;
+        draft.date_to = date_to;
         let tab = &mut self.tabs[self.active];
-        tab.draft.pending_csv = None;
-        tab.draft.provider = ProviderKind::TapeHub;
-        tab.draft.asset_type = asset;
-        tab.draft.segment = segment;
-        tab.draft.exchange = Exchange::default_exchange(segment);
-        tab.draft.code = fav.instrument_id.clone();
-        tab.draft.interval = IntervalId::default_for(asset);
-        self.push_toast(
-            ToastKind::Info,
-            "已载入草稿",
-            Some("点击「确认并绘图」后生效，主图暂不改变".to_owned()),
-        );
-    }
-
-    pub fn clear_favorites(&mut self) {
-        self.favorites = FavoriteStore::empty();
-        self.persist_favorites();
-        self.push_toast(
-            ToastKind::Success,
-            "已清空本地收藏",
-            Some("三个分类仍显示，内容为空".to_owned()),
-        );
+        tab.draft = draft;
+        tab.market_request = None;
+        tab.instrument_request = None;
+        self.tapehub_feed = feed;
+        self.nav = NavMode::Charts;
+        self.panel_collapsed = false;
+        let _ = self.apply_config(false);
     }
 
     fn persist_favorites(&mut self) {
@@ -541,23 +919,16 @@ impl ChartHubApp {
     }
 
     fn settings_signature(&self) -> u64 {
-        crate::data::mock_tapehub::fnv1a64(
+        crate::hash::fnv1a64(
             serde_json::to_vec(&self.settings)
                 .unwrap_or_default()
                 .as_slice(),
         )
     }
 
-    /// 设置变化：即时生效 + 同步到全部标签的工具默认项 + 持久化。
+    /// 设置变化：即时生效 + 持久化。
     pub fn on_settings_changed(&mut self) {
-        self.mock.available = !self.settings.mock_tapehub_unavailable;
-        for tab in &mut self.tabs {
-            tab.candle.grid = self.settings.default_grid;
-            tab.candle.crosshair = self.settings.default_crosshair;
-            tab.candle.volume_pane = self.settings.default_volume_pane;
-            // 点数图 / 量数图的网格为固有呈现（常开），无独立开关。
-            tab.pf.volume_pane = self.settings.default_volume_pane;
-        }
+        self.settings.normalize();
         let signature = self.settings_signature();
         if signature != self.settings_sig {
             self.settings_sig = signature;
@@ -565,6 +936,7 @@ impl ChartHubApp {
                 self.push_toast(ToastKind::Error, "设置保存失败", Some(e));
             }
         }
+        self.schedule_health_poll();
     }
 
     // ------------------------------------------------------------------
@@ -595,6 +967,7 @@ impl ChartHubApp {
                         DialogOutcome::CsvPicked(Ok(Some(PendingCsv {
                             filename,
                             candles: Arc::new(imported.candles),
+                            time_precision: imported.time_precision,
                             code: imported.code,
                             name: imported.name,
                             interval: imported.interval,
@@ -608,13 +981,10 @@ impl ChartHubApp {
     }
 
     pub fn clear_pending_csv(&mut self) {
-        let tab = &mut self.tabs[self.active];
-        tab.draft.pending_csv = None;
-        tab.draft.provider = ProviderKind::TapeHub;
-        // 日期范围恢复全局默认（导入本地文件时会被设为文件首末日期）。
-        let (from, to) = crate::state::default_date_range();
-        tab.draft.date_from = Some(from);
-        tab.draft.date_to = Some(to);
+        let tab_id = self.tabs[self.active].id;
+        self.instrument_tasks.remove(&tab_id);
+        self.instrument_results.remove(&tab_id);
+        self.tabs[self.active].reset_draft();
         self.push_toast(ToastKind::Info, "已清除", None);
     }
 
@@ -661,6 +1031,180 @@ impl ChartHubApp {
     }
 
     // ------------------------------------------------------------------
+    // TapeHub 连接测试与 API Key 验证（后台线程发 HTTP，channel 回传结果）
+    // ------------------------------------------------------------------
+
+    /// 提交地址草稿：规范化后写回设置并持久化；留空视为放弃修改（回显原值）。
+    pub fn commit_tapehub_url(&mut self) {
+        let raw = self.tapehub_url_draft.trim().to_owned();
+        if raw.is_empty() {
+            self.tapehub_url_draft = self.settings.tapehub_url.clone();
+            return;
+        }
+        let url = crate::data::tapehub_http::normalize_base_url(&raw);
+        if url != self.settings.tapehub_url {
+            self.settings.tapehub_url = url;
+            self.on_settings_changed();
+            self.tapehub_test = None;
+            self.tapehub_test_notify = false;
+            self.tapehub_api_test = None;
+            self.start_tapehub_probe(false, true);
+        }
+        // 规范化结果回显到输入框（补协议、去尾斜杠）。
+        self.tapehub_url_draft = self.settings.tapehub_url.clone();
+    }
+
+    pub fn start_tapehub_test(&mut self) {
+        self.commit_tapehub_url();
+        self.start_tapehub_probe(true, true);
+    }
+
+    pub fn commit_tapehub_api_key(&mut self) {
+        let api_key = self.tapehub_api_key_draft.clone();
+        if api_key != self.settings.tapehub_api_key {
+            self.settings.tapehub_api_key = api_key;
+            self.tapehub_api_test = None;
+            self.on_settings_changed();
+        }
+        self.tapehub_api_key_draft = self.settings.tapehub_api_key.clone();
+    }
+
+    pub fn start_tapehub_api_test(&mut self) {
+        self.commit_tapehub_url();
+        self.commit_tapehub_api_key();
+        if self.settings.tapehub_api_key.is_empty() {
+            return;
+        }
+        if self.tapehub_api_test.is_some() {
+            self.push_toast(ToastKind::Info, "已有 X-Api-Key 验证进行中", None);
+            return;
+        }
+        let url = self.settings.tapehub_url.clone();
+        let api_key = self.settings.tapehub_api_key.clone();
+        let ctx = self.egui_ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.tapehub_api_test = Some(rx);
+        self.push_toast(ToastKind::Info, "正在验证 X-Api-Key", Some(url.clone()));
+        std::thread::spawn(move || {
+            let result = TapeHubHttpClient::new(url, &api_key)
+                .and_then(|client| client.validate_api_key())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_tapehub_probe(&mut self, notify: bool, show_checking: bool) {
+        self.next_health_poll = None;
+        if show_checking {
+            self.tapehub_status = TapeHubStatus::Checking;
+        }
+        if self.tapehub_test.is_some() {
+            self.tapehub_test_notify |= notify;
+            if notify {
+                self.push_toast(ToastKind::Info, "已有连接测试进行中", None);
+            }
+            return;
+        }
+        let url = self.settings.tapehub_url.clone();
+        let ctx = self.egui_ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.tapehub_test = Some(rx);
+        self.tapehub_test_notify = notify;
+        if notify {
+            self.push_toast(ToastKind::Info, "正在测试 TapeHub 连接", Some(url.clone()));
+        }
+        std::thread::spawn(move || {
+            let result = crate::data::tapehub_http::ping_blocking(&url).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_tapehub_test(&mut self) {
+        let Some(rx) = self.tapehub_test.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.tapehub_status = if result.is_ok() {
+                    TapeHubStatus::Online
+                } else {
+                    TapeHubStatus::Offline
+                };
+                if self.tapehub_test_notify {
+                    match result {
+                        Ok(()) => self.push_toast(
+                            ToastKind::Success,
+                            "TapeHub 连接正常",
+                            Some(self.settings.tapehub_url.clone()),
+                        ),
+                        Err(message) => {
+                            self.push_toast(ToastKind::Error, "TapeHub 测试失败", Some(message))
+                        }
+                    }
+                }
+                self.tapehub_test_notify = false;
+                self.schedule_health_poll();
+            }
+            Err(mpsc::TryRecvError::Empty) => self.tapehub_test = Some(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.tapehub_status = TapeHubStatus::Offline;
+                if self.tapehub_test_notify {
+                    self.push_toast(ToastKind::Error, "后台任务异常退出", None);
+                }
+                self.tapehub_test_notify = false;
+                self.schedule_health_poll();
+            }
+        }
+    }
+
+    fn poll_tapehub_api_test(&mut self) {
+        let Some(rx) = self.tapehub_api_test.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => self.push_toast(
+                ToastKind::Success,
+                "X-Api-Key 验证通过",
+                Some(self.settings.tapehub_url.clone()),
+            ),
+            Ok(Err(message)) => {
+                self.push_toast(ToastKind::Error, "X-Api-Key 验证失败", Some(message));
+            }
+            Err(mpsc::TryRecvError::Empty) => self.tapehub_api_test = Some(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.push_toast(ToastKind::Error, "X-Api-Key 验证任务异常退出", None);
+            }
+        }
+    }
+
+    fn schedule_health_poll(&mut self) {
+        self.next_health_poll = None;
+        let seconds = self.settings.tapehub_health_poll_seconds;
+        if seconds == 0 || self.settings.tapehub_url.trim().is_empty() {
+            return;
+        }
+        let wait = Duration::from_secs(seconds);
+        self.next_health_poll = Some(Instant::now() + wait);
+        self.egui_ctx.request_repaint_after(wait);
+    }
+
+    fn poll_health_poll(&mut self) {
+        if self.tapehub_test.is_some() {
+            return;
+        }
+        let Some(next) = self.next_health_poll else {
+            return;
+        };
+        if Instant::now() < next {
+            return;
+        }
+        self.next_health_poll = None;
+        self.start_tapehub_probe(false, false);
+    }
+
+    // ------------------------------------------------------------------
     // Toast
     // ------------------------------------------------------------------
 
@@ -685,6 +1229,11 @@ impl eframe::App for ChartHubApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.process_dialogs();
+        self.poll_tapehub_test();
+        self.poll_tapehub_api_test();
+        self.poll_health_poll();
+        self.poll_market_tasks();
+        self.poll_instrument_tasks();
         theme::apply(&ctx);
 
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));

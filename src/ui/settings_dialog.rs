@@ -1,15 +1,16 @@
 //! 设置模态窗口：居中 540 逻辑宽，正文独立滚动，背后深色半透明遮罩。
-//! 排版为标题栏、分节卡片（标签居左、控件居右、布尔项为自绘开关）与
+//! 排版为标题栏、分节卡片（标签居左、控件居右）与
 //! 底部操作栏。支持右上角关闭、完成按钮、Esc 与点击遮罩关闭；
 //! 关闭后焦点返回设置按钮。
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense,
 };
 
 use crate::app::ChartHubApp;
+use crate::model::settings::DEFAULT_TAPEHUB_URL;
 use crate::theme::palette as pal;
-use crate::ui::widgets::{chip, icon_button, Icon};
+use crate::ui::widgets::{icon_button, Icon};
 
 pub fn show(app: &mut ChartHubApp, ctx: &egui::Context) {
     // egui 0.37：Context::screen_rect 更名为 viewport_rect。
@@ -136,89 +137,84 @@ pub fn show(app: &mut ChartHubApp, ctx: &egui::Context) {
 // ---------------------------------------------------------------------------
 
 fn settings_body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
-    // ---- 界面 ----
-    card(ui, "界面", |ui| {
-        setting_row(ui, "底部状态栏", |ui| {
-            if toggle_switch(ui, &mut app.settings.show_status_bar).changed() {
-                app.on_settings_changed();
-            }
-        });
-    });
-    ui.add_space(8.0);
-
-    // ---- 绘图默认 ----
-    card(ui, "绘图默认", |ui| {
-        setting_row(ui, "显示网格", |ui| {
-            if toggle_switch(ui, &mut app.settings.default_grid).changed() {
-                app.on_settings_changed();
-            }
-        });
-        setting_row(ui, "十字光标", |ui| {
-            if toggle_switch(ui, &mut app.settings.default_crosshair).changed() {
-                app.on_settings_changed();
-            }
-        });
-        setting_row(ui, "成交量副图", |ui| {
-            if toggle_switch(ui, &mut app.settings.default_volume_pane).changed() {
-                app.on_settings_changed();
-            }
-        });
-        note(ui, "以上默认项也会即时应用到当前打开的标签页");
-    });
-    ui.add_space(8.0);
-
-    // ---- 行情配色 ----
-    card(ui, "行情配色", |ui| {
-        ui.horizontal(|ui| {
-            swatch(ui, pal::UP);
-            ui.label(RichText::new("红涨").size(12.5).color(pal::TEXT));
-            ui.add_space(10.0);
-            swatch(ui, pal::DOWN);
-            ui.label(RichText::new("绿跌").size(12.5).color(pal::TEXT));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                chip(ui, "已固定", pal::SUB);
-            });
-        });
-    });
-    ui.add_space(8.0);
-
-    // ---- 其他 ----
-    card(ui, "其他", |ui| {
-        setting_row(ui, "版本", |ui| {
-            ui.label(
-                RichText::new("ChartHub Desktop")
-                    .size(11.5)
-                    .monospace()
-                    .color(pal::TEXT),
-            );
-        });
-        setting_row(ui, "技术栈", |ui| {
-            ui.label(
-                RichText::new("Rust · egui · Reqwest")
-                    .size(11.5)
-                    .monospace()
-                    .color(pal::FAINT),
-            );
-        });
-        ui.add_space(2.0);
-        setting_row(ui, "模拟 TapeHub 不可用", |ui| {
-            if toggle_switch(ui, &mut app.settings.mock_tapehub_unavailable).changed() {
-                app.on_settings_changed();
-            }
-        });
-        note(ui, "测试开关：验证红色状态点与数据源不可用时的反馈");
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let danger = egui::Button::new(RichText::new("清空本地收藏").size(12.0).color(pal::UP))
-                .fill(Color32::TRANSPARENT)
-                .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER2))
-                .min_size(vec2(120.0, 26.0))
+    // ---- TapeHub ----
+    card(ui, "TapeHub", |ui| {
+        setting_row(ui, "TapeHub 地址", |ui| {
+            let testing = app.tapehub_test.is_some();
+            // right_to_left：先添加的控件居右（按钮在最右，输入框居其左）。
+            let label = if testing { "测试中…" } else { "测试" };
+            let test_btn = egui::Button::new(RichText::new(label).size(12.0).color(Color32::WHITE))
+                .fill(pal::ACCENT_DIM)
+                .stroke(crate::charts::grid_chart::stroke(1.0, pal::ACCENT))
+                .min_size(vec2(64.0, 26.0))
                 .corner_radius(CornerRadius::same(3));
-            if ui.add(danger).clicked() {
-                app.clear_favorites();
+            if ui.add_enabled(!testing, test_btn).clicked() {
+                app.start_tapehub_test();
+            }
+            let edit = egui::TextEdit::singleline(&mut app.tapehub_url_draft)
+                .desired_width(230.0)
+                .font(egui::TextStyle::Monospace)
+                .hint_text(DEFAULT_TAPEHUB_URL);
+            let resp = ui.add(edit);
+            if resp.lost_focus() {
+                app.commit_tapehub_url();
             }
         });
-        note(ui, "清空后收藏列表仍显示，但内容为空");
+        note(
+            ui,
+            "「测试」向该地址的 /health 发起连通性检查；失焦或点击测试时保存",
+        );
+        setting_row(ui, "X-Api-Key", |ui| {
+            let validating = app.tapehub_api_test.is_some();
+            let can_validate = !validating && !app.tapehub_api_key_draft.is_empty();
+            let label = if validating { "验证中…" } else { "验证" };
+            let validate_btn =
+                egui::Button::new(RichText::new(label).size(12.0).color(Color32::WHITE))
+                    .fill(pal::ACCENT_DIM)
+                    .stroke(crate::charts::grid_chart::stroke(1.0, pal::ACCENT))
+                    .min_size(vec2(64.0, 26.0))
+                    .corner_radius(CornerRadius::same(3));
+            if ui.add_enabled(can_validate, validate_btn).clicked() {
+                app.start_tapehub_api_test();
+            }
+            let edit = egui::TextEdit::singleline(&mut app.tapehub_api_key_draft)
+                .desired_width(230.0)
+                .font(egui::TextStyle::Monospace)
+                .password(true)
+                .hint_text("X-Api-Key");
+            let resp = ui.add(edit);
+            if resp.lost_focus() {
+                app.commit_tapehub_api_key();
+            }
+        });
+        note(
+            ui,
+            "非空时除 /health 外均携带；「验证」请求 /v1/capabilities，失焦保存",
+        );
+        setting_row(ui, "定时轮询", |ui| {
+            let response = ui.add(
+                egui::DragValue::new(&mut app.settings.tapehub_health_poll_seconds)
+                    .range(0..=300)
+                    .speed(1.0)
+                    .suffix(" 秒"),
+            );
+            if response.changed() {
+                app.on_settings_changed();
+            }
+        });
+        note(ui, "地址非空时后台轮询 /health；0 秒表示禁止轮询");
+        setting_row(ui, "数据查询超时", |ui| {
+            let response = ui.add(
+                egui::DragValue::new(&mut app.settings.tapehub_timeout_seconds)
+                    .range(0..=60)
+                    .speed(1.0)
+                    .suffix(" 秒"),
+            );
+            if response.changed() {
+                app.on_settings_changed();
+            }
+        });
+        note(ui, "仅影响图表确认请求；0 秒表示不限制超时");
     });
 }
 
@@ -260,60 +256,4 @@ fn setting_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui
 /// 弱化说明小字。
 fn note(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text.to_owned()).size(10.0).color(pal::FAINT));
-}
-
-/// 自绘拨动开关：36×20 圆角轨道 + 圆形滑块。
-/// 值变化时通过 `mark_changed` 标记，调用方的 `.changed()` 才能感知。
-fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let size = vec2(36.0, 20.0);
-    let before = *on;
-    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-    }
-    if before != *on {
-        resp.mark_changed();
-    }
-    let hovered = resp.hovered();
-    let p = ui.painter();
-    let track = if *on {
-        if hovered {
-            pal::ACCENT
-        } else {
-            pal::ACCENT_DIM
-        }
-    } else if hovered {
-        pal::BORDER2
-    } else {
-        pal::BORDER
-    };
-    p.rect_filled(rect, CornerRadius::same(10), track);
-    if *on {
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(10),
-            Stroke::new(1.0, pal::ACCENT),
-            egui::StrokeKind::Middle,
-        );
-    }
-    let knob_x = if *on {
-        rect.max.x - 12.0
-    } else {
-        rect.min.x + 12.0
-    };
-    let knob_color = if *on { pal::TEXT } else { pal::SUB };
-    p.circle_filled(pos2(knob_x, rect.center().y), 7.0, knob_color);
-    resp
-}
-
-/// 行情配色色块（圆角 + 描边）。
-fn swatch(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(3), color);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(3),
-        Stroke::new(1.0, pal::BORDER2),
-        egui::StrokeKind::Middle,
-    );
 }

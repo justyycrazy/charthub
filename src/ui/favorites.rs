@@ -1,12 +1,11 @@
-//! 左侧“收藏夹”面板：按品种收藏（不再区分图表类型），搜索框与统一收藏列表。
-//! 点击条目只载入草稿，确认后才绘图。
+//! 左侧“收藏夹”面板：按完整 TapeHub 查询配置收藏。
+//! 打开条目会切换到图表分析、恢复配置并自动发起查询。
 
 use egui::TextStyle;
 use egui::{vec2, Align, Color32, CornerRadius, Layout, Margin, RichText};
 
 use crate::app::ChartHubApp;
-use crate::model::favorite::FavoriteChart;
-use crate::model::market::AssetType;
+use crate::model::favorite::FavoriteItem;
 use crate::theme::palette as pal;
 use crate::ui::widgets::{icon_button, section_divider, section_header, Icon};
 
@@ -69,19 +68,17 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
 }
 
 fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
-    // ---- 搜索框 ----
     section_header(ui, "搜索");
     ui.add(
         egui::TextEdit::singleline(&mut app.favorites_query)
-            .hint_text("搜索名称或代码…")
+            .hint_text("搜索标准码…")
             .font(TextStyle::Monospace)
             .desired_width(f32::INFINITY),
     );
     section_divider(ui);
 
-    // ---- 收藏列表（按品种）----
     let query = app.favorites_query.clone();
-    let items: Vec<FavoriteChart> = app
+    let items: Vec<FavoriteItem> = app
         .favorites
         .filtered(&query)
         .into_iter()
@@ -97,31 +94,30 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
             if items.is_empty() {
                 ui.label(RichText::new("暂无收藏").size(11.0).color(pal::FAINT));
             } else {
-                ui.add_space(4.0);
-                let mut open_fav: Option<FavoriteChart> = None;
-                let mut remove_fav: Option<FavoriteChart> = None;
-                for fav in &items {
-                    let asset =
-                        crate::data::mock_tapehub::MockTapeHub::asset_of(&fav.instrument_id)
-                            .unwrap_or(AssetType::Stock);
-                    let info = crate::data::mock_tapehub::MockTapeHub::instrument_info(
-                        asset,
-                        &fav.instrument_id,
-                    );
-                    let code_display = crate::data::mock_tapehub::MockTapeHub::display_code(
-                        asset,
-                        &fav.instrument_id,
-                    );
+                let mut open_fav: Option<FavoriteItem> = None;
+                let mut remove_fav: Option<FavoriteItem> = None;
+                for (index, fav) in items.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                    }
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(info.name.clone()).size(12.0).color(pal::TEXT));
-                            ui.label(
-                                RichText::new(format!("{code_display} · {}", info.market))
-                                    .size(10.0)
-                                    .monospace()
-                                    .color(pal::FAINT),
-                            );
-                        });
+                        ui.label(
+                            RichText::new(&fav.instrument)
+                                .size(12.0)
+                                .strong()
+                                .color(pal::TEXT),
+                        );
+                        interval_pill(ui, fav.interval.label());
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(fav.date_range_label())
+                                .size(10.0)
+                                .monospace()
+                                .color(pal::FAINT),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_button(
                                 ui,
@@ -152,11 +148,26 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         });
 }
 
+fn interval_pill(ui: &mut egui::Ui, label: &str) {
+    egui::Frame::NONE
+        .fill(pal::ACCENT_BG)
+        .stroke(crate::charts::grid_chart::stroke(1.0, pal::ACCENT_DIM))
+        .inner_margin(Margin::symmetric(6, 2))
+        .corner_radius(CornerRadius::same(8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(label.to_owned())
+                    .size(10.0)
+                    .color(pal::ACCENT),
+            );
+        });
+}
+
 fn tool_open(ui: &mut egui::Ui) -> egui::Response {
     let button = egui::Button::new(RichText::new("打开").size(11.0).color(pal::TEXT))
         .fill(Color32::TRANSPARENT)
         .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER2))
         .min_size(vec2(42.0, 22.0))
         .corner_radius(CornerRadius::same(3));
-    ui.add(button).on_hover_text("载入草稿（确认前不改变主图）")
+    ui.add(button).on_hover_text("切换到图表分析并发起查询")
 }

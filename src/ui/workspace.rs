@@ -1,5 +1,5 @@
 //! 右侧工作区：多标签栏、品种摘要栏、当前已应用配置与图表工具栏、
-//! 绘图区与可隐藏的底部状态栏。
+//! 绘图区与底部状态栏。
 
 use egui::TextStyle;
 use egui::{
@@ -7,21 +7,19 @@ use egui::{
 };
 
 use crate::app::ChartHubApp;
-use crate::charts::point_figure::{PfDirection, REVERSAL_CHOICES};
+use crate::charts::point_figure::REVERSAL_CHOICES;
 use crate::model::market::{fmt_price, fmt_ts, ChartType, SourceId};
 use crate::state::MAX_TABS;
 use crate::theme::palette as pal;
-use crate::ui::widgets::{chip, icon_button, paint_icon, status_dot, tool_button, Icon};
+use crate::ui::widgets::{icon_button, paint_icon, tool_button, Icon};
 
 pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     tab_bar(app, ui);
     summary_bar(app, ui);
     toolbar(app, ui);
-    // 上下/侧面板必须在 CentralPanel 之前声明，否则中央面板取走全部剩余
+    // 底部状态栏面板必须在 CentralPanel 之前声明，否则中央面板取走全部剩余
     // 空间后，底部面板只会得到零高度矩形而被裁剪。
-    if app.settings.show_status_bar {
-        status_bar(app, ui);
-    }
+    status_bar(app, ui);
     central_chart(app, ui);
 }
 
@@ -47,7 +45,7 @@ fn tab_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     let selected = i == app.active;
                     let title = app.tabs[i].title();
                     let tab_id = app.tabs[i].id;
-                    let closable = count > 1;
+                    let closable = app.tabs[i].can_close(count);
                     ui.push_id(tab_id, |ui| {
                         // 标题与关闭按钮为一个整体：同一块可点击区域，
                         // 点击右侧 X 区域关闭标签，其余区域切换标签。
@@ -157,25 +155,22 @@ fn tab_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
 // ---------------------------------------------------------------------------
 
 struct SummarySnap {
-    name: String,
     code: String,
-    market: String,
-    segment: Option<&'static str>,
-    exchange: Option<&'static str>,
-    source_short: &'static str,
+    period: String,
+    data_notice: Option<String>,
     starred: bool,
+    /// 收藏星标是否可用：收藏夹仅支持 TapeHub 数据源，本地文件导入禁用。
+    star_enabled: bool,
 }
 
 fn summary_snapshot(app: &ChartHubApp) -> Option<SummarySnap> {
     let applied = app.tabs[app.active].applied.as_ref()?;
     Some(SummarySnap {
-        name: applied.name.clone(),
         code: applied.display_code.clone(),
-        market: applied.market.clone(),
-        segment: applied.segment.map(|seg| seg.label()),
-        exchange: applied.exchange.map(|ex| ex.label()),
-        source_short: applied.source.short(),
+        period: applied.period_label(),
+        data_notice: applied.data_notice.clone(),
         starred: applied.is_favorite(&app.favorites),
+        star_enabled: applied.source == SourceId::TapeHub,
     })
 }
 
@@ -208,44 +203,39 @@ fn summary_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                             star_icon,
                             vec2(28.0, 36.0),
                             false,
-                            true,
-                            if snap.starred {
-                                "取消收藏当前图表类型"
+                            snap.star_enabled,
+                            if !snap.star_enabled {
+                                "收藏夹仅支持 TapeHub 数据源"
+                            } else if snap.starred {
+                                "取消收藏当前查询配置"
                             } else {
-                                "收藏当前图表类型"
+                                "收藏当前查询配置"
                             },
                         );
-                        if star_resp.clicked() {
+                        if snap.star_enabled && star_resp.clicked() {
                             app.toggle_favorite_current();
                         }
 
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(snap.name.clone())
+                                RichText::new(snap.code.clone())
                                     .size(14.5)
                                     .strong()
                                     .color(pal::TEXT),
                             );
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(snap.code.clone())
+                                    RichText::new(snap.period.clone())
                                         .size(10.5)
                                         .monospace()
                                         .color(pal::SUB),
                                 );
-                                ui.label(
-                                    RichText::new(snap.market.clone())
-                                        .size(10.5)
-                                        .color(pal::FAINT),
-                                );
-                                if let Some(seg) = snap.segment {
-                                    chip(ui, seg, pal::SUB);
+                                if let Some(notice) = snap.data_notice {
+                                    ui.label(
+                                        RichText::new("数据可能不完整").size(10.0).color(pal::WARN),
+                                    )
+                                    .on_hover_text(notice);
                                 }
-                                if let Some(ex) = snap.exchange {
-                                    chip(ui, ex, pal::SUB);
-                                }
-                                chip(ui, snap.source_short, pal::SUB);
-                                chip(ui, "模拟数据", pal::WARN);
                             });
                         });
                     });
@@ -309,17 +299,29 @@ fn mode_row(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                                 pal::SUB
                             }),
                     );
+                    // 输入框为空时提示自动算出的格值（来自缓存的点数列结果，
+                    // 留空时 box_value = 0，结果里的格值即自动格值）。
+                    let hint = if app.tabs[app.active].pf.box_value == 0.0 {
+                        let precision = app.tabs[app.active]
+                            .applied
+                            .as_ref()
+                            .map(|a| a.precision)
+                            .unwrap_or(2);
+                        app.pf_result_for_active()
+                            .map(|r| fmt_price(r.box_value, precision))
+                            .unwrap_or_else(|| "自动".to_owned())
+                    } else {
+                        "自动".to_owned()
+                    };
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut app.tabs[app.active].pf.box_input)
-                            .hint_text("0=自动")
+                            .hint_text(hint)
                             .font(TextStyle::Monospace)
                             .desired_width(64.0),
                     );
                     let resp = match box_error {
                         Some(err) => resp.on_hover_text(err),
-                        None => resp.on_hover_text(
-                            "0 或留空 = 自动（ATR(100) 按 2% 最大相对误差取整，不低于品种最小报价单位）",
-                        ),
+                        None => resp.on_hover_text("留空则采用自动格值"),
                     };
                     if resp.changed() {
                         app.tabs[app.active].pf.update_box_from_input();
@@ -342,12 +344,6 @@ fn mode_row(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                             }
                         }
                     });
-                    if draft_chart == ChartType::VolumeNumber {
-                        let vp = app.tabs[app.active].pf.volume_pane;
-                        if tool_button(ui, "量副图", vp, true, "列成交量副图").clicked() {
-                            app.tabs[app.active].pf.volume_pane = !vp;
-                        }
-                    }
                 }
             });
             if let Some(chart) = switch_to {
@@ -368,7 +364,7 @@ fn central_chart(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             let interactive = !app.settings_open;
             let Some(applied) = app.tabs[app.active].applied.clone() else {
-                draw_empty_state(ui);
+                draw_empty_state(ui, app.market_loading_current());
                 return;
             };
             let rect = ui.max_rect();
@@ -422,7 +418,7 @@ fn central_chart(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         });
 }
 
-fn draw_empty_state(ui: &mut egui::Ui) {
+fn draw_empty_state(ui: &mut egui::Ui, loading: bool) {
     let rect = ui.max_rect();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, pal::BG);
@@ -431,14 +427,22 @@ fn draw_empty_state(ui: &mut egui::Ui) {
     painter.text(
         pos2(rect.center().x, rect.center().y + 18.0),
         egui::Align2::CENTER_CENTER,
-        "尚未应用图表配置",
+        if loading {
+            "正在获取 TapeHub 数据"
+        } else {
+            "尚未应用图表配置"
+        },
         egui::FontId::proportional(13.5),
         pal::SUB,
     );
     painter.text(
         pos2(rect.center().x, rect.center().y + 40.0),
         egui::Align2::CENTER_CENTER,
-        "在左侧配置品种与周期，点击「确认并绘图」",
+        if loading {
+            "请求在后台执行，可继续编辑其他标签"
+        } else {
+            "在左侧配置品种与周期，点击「确认并绘图」"
+        },
         egui::FontId::proportional(11.0),
         pal::FAINT,
     );
@@ -455,66 +459,9 @@ fn icon_at(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: Color
 
 fn status_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     let applied = app.tabs[app.active].applied.clone();
-    let pf_columns = if matches!(
-        applied.as_ref().map(|a| a.chart_type),
-        Some(ChartType::PointFigure | ChartType::VolumeNumber)
-    ) {
-        app.pf_result_for_active()
-            .map(|r| r.columns.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let (source_text, provider_text, count_text, loaded_at, ok) = match &applied {
-        Some(applied) => {
-            let total = applied.data.len();
-            let count_text = if applied.chart_type == ChartType::Candlestick {
-                let shown = app.tabs[app.active].candle.visible_count.min(total);
-                format!("数据 {total} · 显示 {shown}")
-            } else {
-                let mut text = format!("数据 {total} 根 · {pf_columns} 列");
-                if let Some(m) = app.tabs[app.active].pf.measurement.as_ref() {
-                    let arrow = if m.direction == PfDirection::Up {
-                        "↑"
-                    } else {
-                        "↓"
-                    };
-                    let prices: Vec<String> = m
-                        .targets
-                        .iter()
-                        .map(|t| fmt_price(t.price, applied.precision))
-                        .collect();
-                    text.push_str(&format!(" · 测量{arrow} 目标 {}", prices.join("/")));
-                    if m.out_of_range {
-                        text.push_str("（目标越界）");
-                    }
-                }
-                text
-            };
-            let source_text = match applied.source {
-                SourceId::TapeHub => "模拟 TapeHub".to_owned(),
-                SourceId::LocalCsv => {
-                    format!(
-                        "本地数据 · {}",
-                        applied.csv_file.clone().unwrap_or_default()
-                    )
-                }
-            };
-            (
-                source_text,
-                applied.provider.to_owned(),
-                count_text,
-                applied.loaded_at,
-                app.mock.available || applied.source == SourceId::LocalCsv,
-            )
-        }
-        None => (
-            "未应用配置".to_owned(),
-            "—".to_owned(),
-            "—".to_owned(),
-            0,
-            true,
-        ),
+    let (status_text, loaded_at) = match &applied {
+        Some(applied) => (applied.status_label(), applied.loaded_at),
+        None => ("未应用配置".to_owned(), 0),
     };
     egui::Panel::bottom("ch_status")
         .exact_size(26.0)
@@ -525,23 +472,8 @@ fn status_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                status_dot(ui, ok, "模拟连接正常", "TapeHub 不可用");
                 ui.label(
-                    RichText::new(source_text)
-                        .size(10.5)
-                        .monospace()
-                        .color(pal::SUB),
-                );
-                ui.label(RichText::new("·").size(10.5).color(pal::FAINT));
-                ui.label(
-                    RichText::new(provider_text)
-                        .size(10.5)
-                        .monospace()
-                        .color(pal::FAINT),
-                );
-                ui.separator();
-                ui.label(
-                    RichText::new(count_text)
+                    RichText::new(status_text)
                         .size(10.5)
                         .monospace()
                         .color(pal::SUB),

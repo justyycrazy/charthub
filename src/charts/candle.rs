@@ -77,11 +77,7 @@ pub fn draw_candles(
         pos2(chart_right, rect.max.y),
     );
     let body = Rect::from_min_max(rect.min, pos2(chart_right, rect.max.y - TIME_H));
-    let vol_h = if view.volume_pane {
-        (body.height() * VOL_SHARE).clamp(36.0, 130.0)
-    } else {
-        0.0
-    };
+    let vol_h = (body.height() * VOL_SHARE).clamp(36.0, 130.0);
     let vol_rect = Rect::from_min_max(pos2(body.min.x, body.max.y - vol_h), body.max);
     let price_rect = Rect::from_min_max(body.min, pos2(body.max.x, body.max.y - vol_h));
 
@@ -159,45 +155,19 @@ pub fn draw_candles(
     let x_of =
         |index: usize| -> f32 { price_rect.min.x + ((index as f32 + 0.5) * BAR_W) - view.scroll_x };
 
-    // ---- 网格 ----
-    if view.grid {
-        let step = nice_step(price_span, 5);
-        let mut tick = (lo / step).ceil() * step;
-        while tick <= hi {
-            let y = y_of(tick);
-            if y > price_rect.min.y && y < price_rect.max.y {
-                painter_all.line_segment(
-                    [pos2(price_rect.min.x, y), pos2(price_rect.max.x, y)],
-                    crate::charts::grid_chart::stroke(1.0, pal::GRID),
-                );
-            }
-            tick += step;
-        }
-        let k = ((count as f32 / 6.5).ceil() as usize).max(1);
-        for index in (start..end).step_by(k) {
-            if (index - start) == 0 && start > 0 {
-                continue;
-            }
-            let x = x_of(index);
-            if x > price_rect.min.x + 1.0 && x < price_rect.max.x - 1.0 {
-                painter_all.line_segment(
-                    [pos2(x, body.min.y), pos2(x, body.max.y)],
-                    crate::charts::grid_chart::stroke(1.0, pal::GRID),
-                );
-            }
-        }
-    }
-
     // ---- 成交量 ----
     let vol_max = candles[start..end]
         .iter()
-        .map(|c| c.volume)
+        .filter_map(|c| c.volume)
         .fold(0.0f64, f64::max);
-    if view.volume_pane && vol_max > 0.0 {
+    if vol_max > 0.0 {
         for (offset, c) in candles[start..end].iter().enumerate() {
             let index = start + offset;
             let x_c = x_of(index);
-            let h = ((c.volume / vol_max) * (vol_rect.height() - 4.0) as f64).max(1.0) as f32;
+            let Some(volume) = c.volume else {
+                continue;
+            };
+            let h = ((volume / vol_max) * (vol_rect.height() - 4.0) as f64).max(1.0) as f32;
             let color = if c.close >= c.open {
                 pal::UP
             } else {
@@ -209,16 +179,23 @@ pub fn draw_candles(
             );
             painter_all.rect_filled(bar, CornerRadius::ZERO, color.gamma_multiply(0.75));
         }
-    }
-    if view.volume_pane {
-        painter_all.line_segment(
-            [
-                pos2(vol_rect.min.x, vol_rect.min.y - 0.5),
-                pos2(vol_rect.max.x, vol_rect.min.y - 0.5),
-            ],
-            crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+    } else if candles[start..end].iter().all(|c| c.volume.is_none()) {
+        painter_all.text(
+            vol_rect.center(),
+            Align2::CENTER_CENTER,
+            "成交量不可用",
+            FontId::proportional(11.0),
+            pal::FAINT,
         );
     }
+    // 副图顶部分隔线。
+    painter_all.line_segment(
+        [
+            pos2(vol_rect.min.x, vol_rect.min.y - 0.5),
+            pos2(vol_rect.max.x, vol_rect.min.y - 0.5),
+        ],
+        crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+    );
 
     // ---- 蜡烛 ----
     for (offset, c) in candles[start..end].iter().enumerate() {
@@ -434,7 +411,7 @@ pub fn draw_candles(
                         color: accent,
                     },
                     TooltipLine {
-                        text: format!("量 {}", fmt_volume(c.volume)),
+                        text: format!("量 {}", c.volume.map_or_else(|| "—".to_owned(), fmt_volume)),
                         color: pal::SUB,
                     },
                 ];

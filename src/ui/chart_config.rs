@@ -1,5 +1,6 @@
 //! 左侧“图表分析”面板：品种代码、时间周期、数据源、数据资产与交易所，
-//! 各分区以分隔线划分。图表类型已移至右侧工具栏的左中右切换控件。
+//! 各分区以分隔线划分。周期「未定义」档位不在可选行中，仅本地数据文件
+//! 无法识别周期时以禁用形式显示。图表类型已移至右侧工具栏的左中右切换控件。
 
 use chrono::Datelike;
 use egui::TextStyle;
@@ -8,12 +9,11 @@ use egui::{
 };
 
 use crate::app::ChartHubApp;
-use crate::data::MarketProvider;
 use crate::model::market::{Exchange, IntervalId, MarketSegment, ASSET_TYPES};
 use crate::theme::palette as pal;
 use crate::ui::widgets::{
     chip, icon_button, icon_button_at, paint_icon, popup_menu_entry, section_divider,
-    section_header, status_dot, tool_button, Icon,
+    section_header, status_dot, status_dot_colored, tool_button, Icon,
 };
 
 pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
@@ -98,48 +98,110 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 .font(TextStyle::Monospace)
                 .desired_width(f32::INFINITY),
         )
-        .on_disabled_hover_text("已选择本地数据文件，清除后可重新输入代码");
+        .on_disabled_hover_text("已导入数据文件，清除后可重新输入");
     } else {
-        let hint = app.tabs[app.active].draft.asset_type.code_hint();
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut app.tabs[app.active].draft.code)
-                .hint_text(hint)
-                .font(TextStyle::Monospace)
-                .desired_width(f32::INFINITY),
-        );
-        if resp.changed() {
-            let raw = app.tabs[app.active].draft.code.clone();
-            app.tabs[app.active].draft.set_code(&raw);
-            // 品种类型不再由用户选择：按代码在内置品种表中自动推断；
-            // 推断命中且当前周期不被新类型支持时，重置为该类型默认周期。
-            let code = app.tabs[app.active].draft.normalized_code();
-            if !code.is_empty() {
-                let inferred =
-                    crate::data::mock_tapehub::MockTapeHub::asset_of(&code).or_else(|| {
-                        crate::data::mock_tapehub::MockTapeHub::asset_of(&code.replace('/', ""))
-                    });
-                if let Some(asset) = inferred {
-                    let draft = &mut app.tabs[app.active].draft;
-                    if asset != draft.asset_type {
-                        draft.asset_type = asset;
-                        // 子市场段 / 交易所随类型重置为默认档。
-                        draft.segment = MarketSegment::default_for(asset);
-                        draft.exchange = Exchange::default_exchange(draft.segment);
-                        let raw = draft.code.clone();
-                        draft.set_code(&raw); // 按新类型重新规范化（如移除斜杠）
-                        if !crate::model::market::IntervalId::intervals_for(asset)
-                            .contains(&draft.interval)
-                        {
-                            draft.interval = IntervalId::default_for(asset);
+        let resolving = app.instrument_resolving_current();
+        let query_enabled = !app.tabs[app.active].draft.code.is_empty() && !resolving;
+        let popup_id = ui.make_persistent_id(("instrument_candidates", app.tabs[app.active].id));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let edit_width = (ui.available_width() - 26.0).max(40.0);
+            let resp = ui.add_enabled(
+                !resolving,
+                egui::TextEdit::singleline(&mut app.tabs[app.active].draft.code)
+                    .hint_text("请输入品种代码")
+                    .font(TextStyle::Monospace)
+                    .desired_width(edit_width),
+            );
+            if resp.changed() {
+                let raw = app.tabs[app.active].draft.code.clone();
+                app.tabs[app.active].draft.set_code(&raw);
+                app.clear_instrument_candidates();
+                egui::Popup::close_id(ui.ctx(), popup_id);
+            }
+            let query = icon_button(
+                ui,
+                Icon::Search,
+                vec2(22.0, 22.0),
+                false,
+                query_enabled,
+                if resolving {
+                    "正在查询 TapeHub 标准码"
+                } else {
+                    "查询 TapeHub 标准码"
+                },
+            );
+            if query.clicked() {
+                app.start_instrument_resolve();
+                egui::Popup::open_id(ui.ctx(), popup_id);
+            }
+            let candidates = app.instrument_candidates_current().to_vec();
+            let resolving = app.instrument_resolving_current();
+            let popup_frame = egui::Frame::popup(ui.style());
+            let horizontal_margin = popup_frame.inner_margin.left + popup_frame.inner_margin.right;
+            let content_width = (resp.rect.width() - f32::from(horizontal_margin)).max(0.0);
+            egui::Popup::new(popup_id, ui.ctx().clone(), &resp, resp.layer_id)
+                .kind(egui::PopupKind::Menu)
+                .layout(egui::Layout::top_down_justified(egui::Align::Min))
+                .frame(popup_frame)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .open_memory(None)
+                .width(resp.rect.width())
+                .gap(4.0)
+                .show(|ui| {
+                    ui.set_min_width(content_width);
+                    ui.set_max_width(content_width);
+                    if resolving {
+                        ui.label(RichText::new("正在查询…").size(11.5).color(pal::SUB));
+                        return;
+                    }
+                    if candidates.is_empty() {
+                        ui.label(RichText::new("没有匹配候选").size(11.5).color(pal::FAINT));
+                        return;
+                    }
+                    for candidate in candidates {
+                        let detail = candidate.asset_type.as_deref().unwrap_or("未指定");
+                        let text = RichText::new(format!(
+                            "{} · {} · {detail}",
+                            candidate.instrument, candidate.market
+                        ))
+                        .size(11.0)
+                        .monospace()
+                        .color(pal::TEXT);
+                        let button = egui::Button::new(text)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
+                            .fill(Color32::TRANSPARENT)
+                            .min_size(vec2(ui.available_width(), 24.0));
+                        if ui.add(button).clicked() {
+                            app.apply_instrument_selection(candidate);
+                            ui.close();
                         }
                     }
-                }
-            }
-        }
+                });
+        });
     }
     section_divider(ui);
 
-    // ---- 2. 日期范围：开始 / 结束两个日历选择框（含端点；空 = 不限制）----
+    // ---- 2. 时间周期：日内一行，日 / 周 / 月一行（「未定义」不在可选行，
+    //      仅本地文件无法识别周期时以禁用形式出现）----
+    section_header(ui, "时间周期");
+    if csv_pending {
+        // 本地文件周期由导入时推断：MT4 取文件名后缀，无法识别时（含通达信）
+        // 显示为禁用的「未定义」标签。
+        let interval = app.tabs[app.active]
+            .draft
+            .pending_csv
+            .as_ref()
+            .map(|pending| pending.interval)
+            .unwrap_or(IntervalId::Custom);
+        chip(ui, interval.label(), pal::SUB);
+    } else {
+        interval_row(app, ui, &IntervalId::INTRADAY_ROW);
+        interval_row(app, ui, &IntervalId::CALENDAR_ROW);
+    }
+    section_divider(ui);
+
+    // ---- 3. 日期范围：开始 / 结束两个日历选择框（含端点；空 = 不限制）----
     // 本地数据文件路径下日期为文件首末 K 线日期，控件禁用只读展示。
     section_header(ui, "日期范围");
     {
@@ -170,23 +232,6 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 }
             }
         }
-    }
-    section_divider(ui);
-
-    // ---- 3. 时间周期：日内一行，日 / 周 / 月 / 未定义一行 ----
-    section_header(ui, "时间周期");
-    if csv_pending {
-        // 本地文件周期由导入时推断：MT4 取文件名后缀，无法识别时（含通达信）为「未定义」。
-        let interval = app.tabs[app.active]
-            .draft
-            .pending_csv
-            .as_ref()
-            .map(|pending| pending.interval)
-            .unwrap_or(IntervalId::Custom);
-        chip(ui, interval.label(), pal::SUB);
-    } else {
-        interval_row(app, ui, &IntervalId::INTRADAY_ROW);
-        interval_row(app, ui, &IntervalId::CALENDAR_ROW);
     }
     section_divider(ui);
 
@@ -246,23 +291,17 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
-                    status_dot(ui, app.mock.available(), "可用", "不可用");
+                    status_dot_colored(ui, app.tapehub_status.color(), app.tapehub_status.label());
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(app.mock.label())
+                        RichText::new("TapeHub")
                             .size(12.5)
                             .monospace()
                             .color(pal::TEXT),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let arrow = icon_button(
-                            ui,
-                            Icon::ChevronRight,
-                            vec2(20.0, 20.0),
-                            false,
-                            app.mock.available(),
-                            "",
-                        );
+                        let arrow =
+                            icon_button(ui, Icon::ChevronRight, vec2(20.0, 20.0), false, true, "");
                         egui::Popup::menu(&arrow).show(|ui| {
                             ui.set_min_width(110.0);
                             // auto 在分隔符之前，其余通道在下方。
@@ -287,40 +326,48 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         section_divider(ui);
     }
 
-    // ---- 5. 数据资产（仅 TapeHub 路径显示；本地文件导入时无关）----
-    if app.mock.available() && !csv_pending {
+    // ---- 5. 数据资产：选择资产后才出现对应市场分段。----
+    if !csv_pending {
         section_header(ui, "资产类型");
         let current_asset = app.tabs[app.active].draft.asset_type;
-        // 四个数据资产固定同一行。
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for asset in ASSET_TYPES {
-                let selected = current_asset == asset;
+                let selected = current_asset == Some(asset);
                 if tool_button(ui, asset.label(), selected, true, "").clicked() {
                     app.select_data_asset(asset);
                 }
             }
         });
 
-        // 股票：CN / HK / US 三行；期货：CN 一行；外汇 / 加密货币：无。
-        for group in MarketSegment::groups_for(current_asset) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for seg in *group {
-                    let selected = app.tabs[app.active].draft.segment == Some(*seg);
-                    if tool_button(ui, seg.label(), selected, true, "").clicked() {
-                        app.select_segment(*seg);
+        if let Some(asset) = current_asset {
+            for group in MarketSegment::groups_for(asset) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for seg in *group {
+                        let selected = app.tabs[app.active].draft.segment == Some(*seg);
+                        if tool_button(ui, seg.label(), selected, true, "").clicked() {
+                            app.select_segment(*seg);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
         section_divider(ui);
     }
 
-    // ---- 6. 交易所（仅 TapeHub 路径显示；本地文件导入时无关）----
-    if app.mock.available() && !csv_pending {
+    // ---- 6. 交易所：股票/期货须先选分段；外汇/加密固定 GLOBAL。----
+    let exchange_visible = match app.tabs[app.active].draft.asset_type {
+        Some(
+            crate::model::market::AssetType::Stock | crate::model::market::AssetType::Commodity,
+        ) => app.tabs[app.active].draft.segment.is_some(),
+        Some(crate::model::market::AssetType::Forex | crate::model::market::AssetType::Crypto) => {
+            true
+        }
+        None => false,
+    };
+    if !csv_pending && exchange_visible {
         section_header(ui, "交易所");
-        // 段被选中时按段给交易所；外汇 / 加密货币（无段）固定 GLOBAL。
         let rows = match app.tabs[app.active].draft.segment {
             Some(seg) => Exchange::rows_for_segment(seg),
             None => Exchange::global_rows(),
@@ -342,43 +389,60 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     if csv_pending {
         return;
     }
+    let loading = app.market_loading_current();
+    let selection_error = app.tabs[app.active].draft.market_selection_error();
+    let enabled = !loading && selection_error.is_none();
     ui.add_space(20.0);
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
     let p = ui.painter();
-    let fill = if resp.hovered() {
+    let fill = if !enabled {
+        pal::ACCENT_DIM.gamma_multiply(0.4)
+    } else if resp.hovered() {
         pal::ACCENT
     } else {
         pal::ACCENT_DIM
+    };
+    let stroke_color = if enabled {
+        pal::ACCENT
+    } else {
+        pal::ACCENT_DIM.gamma_multiply(0.5)
     };
     p.rect_filled(rect, CornerRadius::same(3), fill);
     p.rect_stroke(
         rect,
         CornerRadius::same(3),
-        crate::charts::grid_chart::stroke(1.0, pal::ACCENT),
+        crate::charts::grid_chart::stroke(1.0, stroke_color),
         egui::StrokeKind::Middle,
     );
     p.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
-        "确认",
+        if loading { "获取中…" } else { "确认" },
         egui::FontId::proportional(12.5),
-        Color32::WHITE,
+        if enabled {
+            Color32::WHITE
+        } else {
+            Color32::WHITE.gamma_multiply(0.45)
+        },
     );
-    if resp.clicked() {
-        // 失败时已通过 toast 上报，这里不重复处理返回值。
+    if loading {
+        resp.on_hover_text("正在获取 TapeHub 数据");
+    } else if let Some(message) = selection_error {
+        resp.on_hover_text(message);
+    } else if resp.clicked() {
         let _ = app.apply_config(false);
     }
 }
 
-/// 一行周期切换按钮；全部档位（含“未定义”）均为可选。
+/// 一行周期切换按钮（可选行不含「未定义」档位）。
 fn interval_row(app: &mut ChartHubApp, ui: &mut egui::Ui, intervals: &[IntervalId]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for interval in intervals {
-            let selected = app.tabs[app.active].draft.interval == *interval;
+            let selected = app.tabs[app.active].draft.interval == Some(*interval);
             if tool_button(ui, interval.label(), selected, true, "").clicked() {
-                app.tabs[app.active].draft.interval = *interval;
+                app.tabs[app.active].draft.select_interval(*interval);
             }
         }
     });

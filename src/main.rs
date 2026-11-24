@@ -5,6 +5,7 @@
 mod app;
 mod charts;
 mod data;
+mod hash;
 mod model;
 mod state;
 mod theme;
@@ -16,7 +17,7 @@ use egui::ViewportBuilder;
 fn main() -> eframe::Result {
     let options = NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("ChartHub — 原生行情图表（模拟数据）")
+            .with_title("ChartHub")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1080.0, 680.0]),
         ..Default::default()

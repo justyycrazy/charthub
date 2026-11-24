@@ -1,5 +1,5 @@
 //! 行情领域基础类型：图表类型、品种类型、周期、K 线与品种信息，
-//! 以及代码规范化与通用格式化工具。
+//! 以及通用格式化工具。
 
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -19,14 +19,6 @@ impl ChartType {
             Self::Candlestick => "K线图",
             Self::PointFigure => "点数图",
             Self::VolumeNumber => "量数图",
-        }
-    }
-
-    pub fn short(self) -> &'static str {
-        match self {
-            Self::Candlestick => "K线",
-            Self::PointFigure => "点数",
-            Self::VolumeNumber => "量数",
         }
     }
 }
@@ -64,21 +56,13 @@ impl AssetType {
             Self::Crypto => "加密货币",
         }
     }
-
-    pub fn code_hint(self) -> &'static str {
-        match self {
-            Self::Stock => "例如 600519",
-            Self::Commodity => "例如 AU2506",
-            Self::Forex => "例如 EURUSD",
-            Self::Crypto => "例如 BTCUSDT",
-        }
-    }
 }
 
 /// 时间周期。
-/// `Custom`（“未定义”）为时间周期行的可选档位之一，同时用于本地导入
-/// 文件中无法识别的周期。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// `Custom`（“未定义”）不在面板可选档位中，仅用于本地导入文件中
+/// 无法识别的周期（左侧面板以禁用形式显示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IntervalId {
     M5,
     M15,
@@ -128,21 +112,14 @@ impl MarketSegment {
         }
     }
 
-    /// 该段所属的数据资产（供测试与后续扩展使用）。
-    #[allow(dead_code)]
-    pub fn asset(self) -> AssetType {
+    pub fn tapehub_asset_type(self) -> &'static str {
         match self {
-            Self::CnContract | Self::CnMain | Self::CnWeighted => AssetType::Commodity,
-            _ => AssetType::Stock,
-        }
-    }
-
-    /// 某数据资产的默认段（外汇 / 加密货币无段）。
-    pub fn default_for(asset: AssetType) -> Option<Self> {
-        match asset {
-            AssetType::Stock => Some(Self::CnStock),
-            AssetType::Commodity => Some(Self::CnContract),
-            _ => None,
+            Self::CnStock | Self::HkStock | Self::UsStock => "stock",
+            Self::CnIndex | Self::HkIndex | Self::UsIndex => "index",
+            Self::CnEtf | Self::HkEtf | Self::UsEtf => "etf",
+            Self::CnContract => "contract",
+            Self::CnMain => "continuous",
+            Self::CnWeighted => "weighted-index",
         }
     }
 
@@ -207,6 +184,23 @@ impl Exchange {
         }
     }
 
+    pub fn tapehub_market(self) -> Option<&'static str> {
+        match self {
+            Self::Sse
+            | Self::Szse
+            | Self::Bse
+            | Self::Shfe
+            | Self::Ine
+            | Self::Dce
+            | Self::Czce
+            | Self::Gfex
+            | Self::Cffex => Some("CN"),
+            Self::Hkex => Some("HK"),
+            Self::Nyse | Self::Nasdaq | Self::Cboe => Some("US"),
+            Self::Global => None,
+        }
+    }
+
     /// 子市场段对应的交易所分组行（期货为两行）。
     pub fn rows_for_segment(segment: MarketSegment) -> &'static [&'static [Exchange]] {
         match segment {
@@ -230,24 +224,129 @@ impl Exchange {
     pub fn global_rows() -> &'static [&'static [Exchange]] {
         &[&[Self::Global]]
     }
+}
 
-    /// 子市场段的默认交易所。
-    pub fn default_for_segment(segment: MarketSegment) -> Self {
-        match segment {
-            MarketSegment::CnStock | MarketSegment::CnIndex | MarketSegment::CnEtf => Self::Sse,
-            MarketSegment::HkStock | MarketSegment::HkIndex | MarketSegment::HkEtf => Self::Hkex,
-            MarketSegment::UsStock | MarketSegment::UsIndex | MarketSegment::UsEtf => Self::Nyse,
-            MarketSegment::CnContract | MarketSegment::CnMain | MarketSegment::CnWeighted => {
-                Self::Shfe
-            }
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InstrumentRef {
+    pub instrument: String,
+    pub market: String,
+    pub asset_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChartSelection {
+    pub asset: AssetType,
+    pub segment: Option<MarketSegment>,
+    pub exchange: Exchange,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InstrumentSelectionError {
+    #[error("品种候选未提供 asset_type，请手动选择资产类型")]
+    MissingAssetType,
+    #[error("标准品种代码与 market 不一致")]
+    InvalidInstrument,
+    #[error("当前界面不支持该资产类型：{0}")]
+    UnsupportedAssetType(String),
+    #[error("当前界面不支持该交易所：{0}")]
+    UnsupportedExchange(String),
+}
+
+impl InstrumentRef {
+    #[cfg(test)]
+    pub fn new(instrument: &str, market: &str, asset_type: Option<&str>) -> Self {
+        Self {
+            instrument: instrument.to_owned(),
+            market: market.to_owned(),
+            asset_type: asset_type.map(str::to_owned),
         }
     }
 
-    /// 由（可选）子市场段推导默认交易所；外汇 / 加密货币为 GLOBAL。
-    pub fn default_exchange(segment: Option<MarketSegment>) -> Option<Self> {
-        Some(match segment {
-            Some(seg) => Self::default_for_segment(seg),
-            None => Self::Global,
+    pub fn symbol(&self) -> Option<&str> {
+        self.instrument.splitn(3, '-').nth(2)
+    }
+
+    pub fn chart_selection(&self) -> Result<ChartSelection, InstrumentSelectionError> {
+        let mut parts = self.instrument.splitn(3, '-');
+        let market = parts
+            .next()
+            .ok_or(InstrumentSelectionError::InvalidInstrument)?;
+        let exchange_code = parts
+            .next()
+            .ok_or(InstrumentSelectionError::InvalidInstrument)?;
+        let symbol = parts
+            .next()
+            .ok_or(InstrumentSelectionError::InvalidInstrument)?;
+        if symbol.is_empty() || market != self.market {
+            return Err(InstrumentSelectionError::InvalidInstrument);
+        }
+        let kind = self
+            .asset_type
+            .as_deref()
+            .ok_or(InstrumentSelectionError::MissingAssetType)?;
+        let (asset, segment) = match kind {
+            "stock" | "index" | "etf" => {
+                let segment = match (market, kind) {
+                    ("CN", "stock") => MarketSegment::CnStock,
+                    ("CN", "index") => MarketSegment::CnIndex,
+                    ("CN", "etf") => MarketSegment::CnEtf,
+                    ("HK", "stock") => MarketSegment::HkStock,
+                    ("HK", "index") => MarketSegment::HkIndex,
+                    ("HK", "etf") => MarketSegment::HkEtf,
+                    ("US", "stock") => MarketSegment::UsStock,
+                    ("US", "index") => MarketSegment::UsIndex,
+                    ("US", "etf") => MarketSegment::UsEtf,
+                    _ => {
+                        return Err(InstrumentSelectionError::UnsupportedAssetType(
+                            kind.to_owned(),
+                        ));
+                    }
+                };
+                (AssetType::Stock, Some(segment))
+            }
+            "contract" if market == "CN" => (AssetType::Commodity, Some(MarketSegment::CnContract)),
+            "continuous" if market == "CN" => (AssetType::Commodity, Some(MarketSegment::CnMain)),
+            "weighted-index" if market == "CN" => {
+                (AssetType::Commodity, Some(MarketSegment::CnWeighted))
+            }
+            "forex" if market == "GLOBAL" && exchange_code == "OTC" => (AssetType::Forex, None),
+            "crypto" if market == "GLOBAL" && exchange_code == "CRYPTO" => {
+                (AssetType::Crypto, None)
+            }
+            _ => {
+                return Err(InstrumentSelectionError::UnsupportedAssetType(
+                    kind.to_owned(),
+                ));
+            }
+        };
+        let exchange = if matches!(asset, AssetType::Forex | AssetType::Crypto) {
+            Exchange::Global
+        } else {
+            match exchange_code {
+                "SSE" => Exchange::Sse,
+                "SZSE" => Exchange::Szse,
+                "BSE" => Exchange::Bse,
+                "HKEX" => Exchange::Hkex,
+                "NYSE" => Exchange::Nyse,
+                "NASDAQ" => Exchange::Nasdaq,
+                "CBOE" => Exchange::Cboe,
+                "SHFE" => Exchange::Shfe,
+                "INE" => Exchange::Ine,
+                "DCE" => Exchange::Dce,
+                "CZCE" => Exchange::Czce,
+                "GFEX" => Exchange::Gfex,
+                "CFFEX" => Exchange::Cffex,
+                other => {
+                    return Err(InstrumentSelectionError::UnsupportedExchange(
+                        other.to_owned(),
+                    ));
+                }
+            }
+        };
+        Ok(ChartSelection {
+            asset,
+            segment,
+            exchange,
         })
     }
 }
@@ -263,10 +362,12 @@ impl IntervalId {
         Self::M240,
     ];
 
-    /// 日历周期行；`Custom`（“未定义”）为普通可选档位。
-    pub const CALENDAR_ROW: [IntervalId; 4] = [Self::D1, Self::W1, Self::MO1, Self::Custom];
+    /// 日历周期行；不含 `Custom`（“未定义”仅本地文件无法识别周期时以
+    /// 禁用形式显示，不作为可选档位）。
+    pub const CALENDAR_ROW: [IntervalId; 3] = [Self::D1, Self::W1, Self::MO1];
 
-    /// 可选周期列表（全部数据资产统一，含 `Custom`）。
+    /// 有效周期列表，仅供离线 Mock 与映射测试使用。
+    #[cfg(test)]
     pub const SELECTABLE: [IntervalId; 10] = [
         Self::M5,
         Self::M15,
@@ -280,14 +381,9 @@ impl IntervalId {
         Self::Custom,
     ];
 
-    /// 可选周期列表（全部数据资产统一，含 `Custom`）。
+    #[cfg(test)]
     pub fn intervals_for(_asset: AssetType) -> &'static [IntervalId] {
         &Self::SELECTABLE
-    }
-
-    /// 默认周期：日线（所有内置 Mock 品种均有日线，符合“默认使用日线”规则）。
-    pub fn default_for(_asset: AssetType) -> Self {
-        Self::D1
     }
 
     pub fn label(self) -> &'static str {
@@ -305,7 +401,8 @@ impl IntervalId {
         }
     }
 
-    /// ASCII 周期代码，用于导出文件名（例如 `600519.SH_1d.csv`、`BTCUSDT_60m.csv`）。
+    /// ASCII 周期代码，用于导出文件名（例如 `600519.SH_1d.csv`、`BTCUSD_60m.csv`）。
+    #[cfg(test)]
     pub fn ascii(self) -> &'static str {
         match self {
             Self::M5 => "5m",
@@ -321,6 +418,22 @@ impl IntervalId {
         }
     }
 
+    pub fn tapehub_code(self) -> Option<&'static str> {
+        match self {
+            Self::M5 => Some("PT5M"),
+            Self::M15 => Some("PT15M"),
+            Self::M30 => Some("PT30M"),
+            Self::M60 => Some("PT1H"),
+            Self::M120 => Some("PT2H"),
+            Self::M240 => Some("PT4H"),
+            Self::D1 => Some("P1D"),
+            Self::W1 => Some("P1W"),
+            Self::MO1 => Some("P1M"),
+            Self::Custom => None,
+        }
+    }
+
+    #[cfg(test)]
     pub fn seconds(self) -> i64 {
         match self {
             Self::M5 => 300,
@@ -363,16 +476,14 @@ pub enum SourceId {
     LocalCsv,
 }
 
-impl SourceId {
-    pub fn short(self) -> &'static str {
-        match self {
-            Self::TapeHub => "TapeHub",
-            Self::LocalCsv => "本地",
-        }
-    }
+/// 原始数据的时间精度，用于保留仅日期与带时间数据的显示差异。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimePrecision {
+    Date,
+    DateTime,
 }
 
-/// 一根 OHLCV。
+/// 一根 OHLCV；部分外汇和加密数据源不提供成交量。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Candle {
     pub time: i64,
@@ -380,52 +491,30 @@ pub struct Candle {
     pub high: f64,
     pub low: f64,
     pub close: f64,
-    pub volume: f64,
+    pub volume: Option<f64>,
 }
 
 impl Candle {
-    /// 校验 OHLC 关系与数值合法性（有限、大于零、量非负）。
+    /// 校验 OHLC 关系与数值合法性（有限、大于零，已有成交量非负）。
     pub fn is_valid(&self) -> bool {
         let prices_ok = [self.open, self.high, self.low, self.close]
             .iter()
             .all(|v| v.is_finite() && *v > 0.0);
         prices_ok
-            && self.volume.is_finite()
-            && self.volume >= 0.0
+            && self.volume.is_none_or(|v| v.is_finite() && v >= 0.0)
             && self.high >= self.open.max(self.close)
             && self.low <= self.open.min(self.close)
             && self.time >= 0
     }
 }
 
-/// 品种信息（Mock 与未来真实数据源共用）。
-#[derive(Debug, Clone)]
-pub struct InstrumentInfo {
-    pub id: String,
-    pub name: String,
-    pub market: String,
-    /// 品种所属类型（保留在信息结构中，供未来数据源与展示使用）。
-    #[allow(dead_code)]
-    pub asset: AssetType,
-    pub base_price: f64,
-    pub precision: u32,
-    pub base_volume: f64,
-}
-
-/// 品种代码规范化：
-/// - 去除首尾与内部所有空白；
-/// - 统一转为大写；
-/// - 外汇与加密货币移除斜杠（EUR/USD → EURUSD）。
-pub fn normalize_code(asset: AssetType, raw: &str) -> String {
-    let cleaned: String = raw
+/// 输入框代码：裁剪左右空白、ASCII 大写，只保留字母、数字、`.`、`-`。
+pub fn sanitize_code_input(raw: &str) -> String {
+    raw.trim()
         .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_uppercase();
-    match asset {
-        AssetType::Forex | AssetType::Crypto => cleaned.replace('/', ""),
-        _ => cleaned,
-    }
+        .map(|c| c.to_ascii_uppercase())
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        .collect()
 }
 
 /// UTC+8 固定偏移（秒）。
@@ -500,7 +589,7 @@ pub fn filter_by_date_range(
     )
 }
 
-/// 当前 Unix 时间戳（秒）。用 std::time 获取，chrono 无需启用 clock 特性（减小体积）。
+/// 当前 Unix 时间戳（秒）；行情时间解析与格式化由 chrono 负责。
 pub fn now_ts() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -513,23 +602,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_forex_removes_slash_and_spaces() {
-        assert_eq!(normalize_code(AssetType::Forex, " EUR/USD "), "EURUSD");
-        assert_eq!(normalize_code(AssetType::Forex, "eur/usd"), "EURUSD");
-        assert_eq!(normalize_code(AssetType::Forex, " e ur /u sd "), "EURUSD");
+    fn instrument_reference_projects_without_changing_identity() {
+        let reference = InstrumentRef::new("CN-SHFE-AU", "CN", Some("continuous"));
+        let selection = reference.chart_selection().unwrap();
+        assert_eq!(reference.symbol(), Some("AU"));
+        assert_eq!(reference.asset_type.as_deref(), Some("continuous"));
+        assert_eq!(selection.asset, AssetType::Commodity);
+        assert_eq!(selection.segment, Some(MarketSegment::CnMain));
+        assert_eq!(selection.exchange, Exchange::Shfe);
+
+        let option = InstrumentRef::new("CN-DCE-M2701-C-3500", "CN", Some("commodity-option"));
+        assert_eq!(option.symbol(), Some("M2701-C-3500"));
     }
 
     #[test]
-    fn normalize_crypto_removes_slash() {
-        assert_eq!(normalize_code(AssetType::Crypto, "BTC/USDT"), "BTCUSDT");
-        assert_eq!(normalize_code(AssetType::Crypto, " btc / usdt "), "BTCUSDT");
+    fn instrument_reference_rejects_inconsistent_market() {
+        let reference = InstrumentRef::new("CN-SSE-600519", "HK", Some("stock"));
+        assert!(matches!(
+            reference.chart_selection(),
+            Err(InstrumentSelectionError::InvalidInstrument)
+        ));
     }
 
     #[test]
-    fn normalize_stock_keeps_code_uppercased() {
-        assert_eq!(normalize_code(AssetType::Stock, " 600519 "), "600519");
-        assert_eq!(normalize_code(AssetType::Stock, "60 0519"), "600519");
-        assert_eq!(normalize_code(AssetType::Commodity, " au2506 "), "AU2506");
+    fn code_input_uppercases_trims_and_filters_to_whitelist() {
+        assert_eq!(sanitize_code_input(" \t au/26_01.-x? "), "AU2601.-X");
+        assert_eq!(sanitize_code_input(" a u "), "AU");
+        assert_eq!(sanitize_code_input(" 黄au "), "AU");
+        assert_eq!(sanitize_code_input(" -br.k- "), "-BR.K-");
     }
 
     #[test]
@@ -550,13 +650,10 @@ mod tests {
         for asset in ASSET_TYPES {
             assert_eq!(IntervalId::intervals_for(asset), expected);
         }
-        // 默认周期为日线。
-        for asset in ASSET_TYPES {
-            assert_eq!(IntervalId::default_for(asset), IntervalId::D1);
-        }
-        // 两行布局：日内 6 个，日历 4 个（含“未定义”）。
+        // 两行布局：日内 6 个，日历 3 个；「未定义」不在可选行。
         assert_eq!(IntervalId::INTRADAY_ROW.len(), 6);
-        assert_eq!(IntervalId::CALENDAR_ROW.len(), 4);
+        assert_eq!(IntervalId::CALENDAR_ROW.len(), 3);
+        assert!(!IntervalId::CALENDAR_ROW.contains(&IntervalId::Custom));
     }
 
     #[test]
@@ -575,15 +672,20 @@ mod tests {
             high: 11.0,
             low: 9.5,
             close: 10.5,
-            volume: 100.0,
+            volume: Some(100.0),
         };
         assert!(ok.is_valid());
         let bad_high = Candle { high: 9.0, ..ok };
         assert!(!bad_high.is_valid());
         let bad_low = Candle { low: 10.6, ..ok };
         assert!(!bad_low.is_valid());
-        let negative_volume = Candle { volume: -1.0, ..ok };
+        let negative_volume = Candle {
+            volume: Some(-1.0),
+            ..ok
+        };
         assert!(!negative_volume.is_valid());
+        let missing_volume = Candle { volume: None, ..ok };
+        assert!(missing_volume.is_valid());
         let nan = Candle {
             close: f64::NAN,
             ..ok
