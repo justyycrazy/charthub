@@ -1,12 +1,12 @@
 //! K 线图：egui Painter 自绘 OHLC、成交量副图、坐标轴、十字光标、
 //! 最新价标记与键盘浏览。
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, PointerButton, Rect, Sense, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, PointerButton, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::charts::grid_chart::{
-    clamp_label_x, dashed_hline, dashed_vline, draw_tooltip, nice_step, TooltipLine,
+    TooltipLine, clamp_label_x, dashed_hline, dashed_vline, draw_tooltip, nice_step,
 };
-use crate::model::market::{fmt_price, fmt_ts, fmt_volume, Candle, IntervalId};
+use crate::model::market::{Candle, IntervalId, TimePrecision, fmt_price, fmt_ts, fmt_volume};
 use crate::theme::palette as pal;
 
 const AXIS_W: f32 = 64.0;
@@ -14,12 +14,88 @@ const TIME_H: f32 = 22.0;
 const VOL_SHARE: f32 = 0.24;
 /// 固定柱宽（逻辑像素），全部数据按此宽度渲染，超出窗口部分拖动浏览。
 const BAR_W: f32 = 12.0;
+const MAX_PRICE_TICKS: usize = 32;
+
+fn padded_price_range(mut lo: f64, mut hi: f64) -> (f64, f64) {
+    if !lo.is_finite() || !hi.is_finite() {
+        return (-1.0, 1.0);
+    }
+    if hi < lo {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    if hi == lo {
+        let base = hi;
+        lo = base - 1.0;
+        hi = base + 1.0;
+        if !lo.is_finite() || lo >= base {
+            lo = base.next_down();
+        }
+        if !hi.is_finite() || hi <= base {
+            hi = base.next_up();
+        }
+        if !lo.is_finite() {
+            lo = base;
+        }
+        if !hi.is_finite() {
+            hi = base;
+        }
+    }
+
+    let pad = (hi - lo) * 0.06;
+    if pad.is_finite() {
+        let padded_lo = lo - pad;
+        let padded_hi = hi + pad;
+        if padded_lo.is_finite() {
+            lo = padded_lo;
+        }
+        if padded_hi.is_finite() {
+            hi = padded_hi;
+        }
+    }
+    let span = hi - lo;
+    if !span.is_finite() || span <= 0.0 {
+        (-1.0, 1.0)
+    } else {
+        (lo, hi)
+    }
+}
+
+fn price_ticks(lo: f64, hi: f64) -> Vec<f64> {
+    let step = nice_step(hi - lo, 5);
+    if !step.is_finite() || step <= 0.0 {
+        return Vec::new();
+    }
+    let scaled = lo / step;
+    let mut tick = if scaled.is_finite() {
+        scaled.ceil() * step
+    } else {
+        lo
+    };
+    if !tick.is_finite() {
+        return Vec::new();
+    }
+    tick = tick.max(lo);
+
+    let mut ticks = Vec::new();
+    for _ in 0..MAX_PRICE_TICKS {
+        if !tick.is_finite() || tick > hi {
+            break;
+        }
+        ticks.push(tick);
+        let next = tick + step;
+        if !next.is_finite() || next <= tick {
+            break;
+        }
+        tick = next;
+    }
+    ticks
+}
 
 // ---------------------------------------------------------------------------
 // 绘制
 // ---------------------------------------------------------------------------
 
-fn time_label_pattern(interval: IntervalId) -> &'static str {
+fn time_label_pattern(interval: IntervalId, precision: TimePrecision) -> &'static str {
     match interval {
         IntervalId::M5
         | IntervalId::M15
@@ -27,12 +103,13 @@ fn time_label_pattern(interval: IntervalId) -> &'static str {
         | IntervalId::M60
         | IntervalId::M120
         | IntervalId::M240 => "%m-%d %H:%M",
+        IntervalId::Custom if precision == TimePrecision::DateTime => "%m-%d %H:%M",
         IntervalId::D1 | IntervalId::W1 | IntervalId::Custom => "%Y-%m-%d",
         IntervalId::MO1 => "%Y-%m",
     }
 }
 
-fn tooltip_time_pattern(interval: IntervalId) -> &'static str {
+fn tooltip_time_pattern(interval: IntervalId, precision: TimePrecision) -> &'static str {
     match interval {
         IntervalId::M5
         | IntervalId::M15
@@ -40,21 +117,33 @@ fn tooltip_time_pattern(interval: IntervalId) -> &'static str {
         | IntervalId::M60
         | IntervalId::M120
         | IntervalId::M240 => "%Y-%m-%d %H:%M",
+        IntervalId::Custom if precision == TimePrecision::DateTime => "%Y-%m-%d %H:%M",
         _ => "%Y-%m-%d",
     }
 }
 
-/// 绘制 K 线图（固定柱宽、全量渲染；滚轮 / 拖拽 / 方向键横向浏览，
+#[derive(Debug, Clone, Copy)]
+pub struct CandleFormat {
+    pub interval: IntervalId,
+    pub time_precision: TimePrecision,
+    pub precision: u32,
+}
+
+/// 绘制 K 线图（固定柱宽、可见切片渲染；滚轮 / 拖拽 / 方向键横向浏览，
 /// 价格轴随可见范围自适应）。
 pub fn draw_candles(
     ui: &mut egui::Ui,
     rect: Rect,
     candles: &[Candle],
     view: &mut crate::state::CandleView,
-    interval: IntervalId,
-    precision: u32,
+    format: CandleFormat,
     interactive: bool,
 ) {
+    let CandleFormat {
+        interval,
+        time_precision,
+        precision,
+    } = format;
     let painter_all = ui.painter_at(rect);
     painter_all.rect_filled(rect, CornerRadius::ZERO, pal::BG);
 
@@ -134,14 +223,7 @@ pub fn draw_candles(
         lo = lo.min(c.low);
         hi = hi.max(c.high);
     }
-    if hi <= lo {
-        let base = if hi.is_finite() { hi } else { 1.0 };
-        lo = base - 1.0;
-        hi = base + 1.0;
-    }
-    let pad = (hi - lo) * 0.06;
-    lo -= pad;
-    hi += pad;
+    let (lo, hi) = padded_price_range(lo, hi);
     let price_span = hi - lo;
 
     let y_of = |price: f64| -> f32 {
@@ -223,7 +305,7 @@ pub fn draw_candles(
 
     // ---- 时间标签（最新一根优先，首尾兜底，按实际文字宽度去重防重叠）----
     {
-        let pattern = time_label_pattern(interval);
+        let pattern = time_label_pattern(interval, time_precision);
         let k = ((count as f32 / 6.5).ceil() as usize).max(1);
         let mut drawn: Vec<f32> = Vec::new();
         let mut draw_time = |index: usize, painter: &egui::Painter| {
@@ -260,21 +342,16 @@ pub fn draw_candles(
     }
 
     // ---- 价格轴标签 ----
-    {
-        let step = nice_step(price_span, 5);
-        let mut tick = (lo / step).ceil() * step;
-        while tick <= hi {
-            let y = y_of(tick);
-            if y > axis_rect.min.y + 8.0 && y < axis_rect.max.y - 8.0 {
-                painter_all.text(
-                    pos2(axis_rect.max.x - 6.0, y),
-                    Align2::RIGHT_CENTER,
-                    fmt_price(tick, precision),
-                    FontId::monospace(9.5),
-                    pal::FAINT,
-                );
-            }
-            tick += step;
+    for tick in price_ticks(lo, hi) {
+        let y = y_of(tick);
+        if y > axis_rect.min.y + 8.0 && y < axis_rect.max.y - 8.0 {
+            painter_all.text(
+                pos2(axis_rect.max.x - 6.0, y),
+                Align2::RIGHT_CENTER,
+                fmt_price(tick, precision),
+                FontId::monospace(9.5),
+                pal::FAINT,
+            );
         }
     }
 
@@ -315,111 +392,203 @@ pub fn draw_candles(
     }
 
     // ---- 十字光标与 OHLCV 提示 ----
-    if view.crosshair && interactive {
-        if let Some(hp) = resp.hover_pos() {
-            if body.contains(hp) {
-                let offset = (((hp.x - price_rect.min.x) + view.scroll_x) / BAR_W)
-                    .floor()
-                    .max(0.0) as usize;
-                let index = offset.min(end - 1);
-                let x_c = x_of(index);
-                dashed_vline(&painter_all, x_c, body.min.y, body.max.y, pal::BORDER2);
-                dashed_hline(
-                    &painter_all,
-                    price_rect.min.x,
-                    price_rect.max.x,
-                    hp.y,
-                    pal::BORDER2,
-                );
+    if view.crosshair
+        && interactive
+        && let Some(hp) = resp.hover_pos()
+        && body.contains(hp)
+    {
+        let offset = (((hp.x - price_rect.min.x) + view.scroll_x) / BAR_W)
+            .floor()
+            .max(0.0) as usize;
+        let index = offset.min(end - 1);
+        let x_c = x_of(index);
+        dashed_vline(&painter_all, x_c, body.min.y, body.max.y, pal::BORDER2);
+        dashed_hline(
+            &painter_all,
+            price_rect.min.x,
+            price_rect.max.x,
+            hp.y,
+            pal::BORDER2,
+        );
 
-                // 轴标签
-                let time_text = fmt_ts(candles[index].time, time_label_pattern(interval));
-                let t_galley =
-                    painter_all.layout_no_wrap(time_text, FontId::monospace(10.0), pal::TEXT);
-                let tag_w = t_galley.size().x + 10.0;
-                let tag_x = clamp_label_x(x_c, tag_w * 0.5, time_rect.min.x, time_rect.max.x);
-                painter_all.rect_filled(
-                    Rect::from_min_size(
-                        pos2(tag_x - tag_w * 0.5, time_rect.min.y + 2.0),
-                        vec2(tag_w, time_rect.height() - 4.0),
-                    ),
-                    CornerRadius::same(2),
-                    pal::BORDER2,
-                );
-                painter_all.galley(
-                    pos2(
-                        tag_x - t_galley.size().x * 0.5,
-                        time_rect.center().y - t_galley.size().y * 0.5,
-                    ),
-                    t_galley,
-                    pal::TEXT,
-                );
-                if price_rect.contains(hp) {
-                    let p = price_at(hp.y);
-                    let label = fmt_price(p, precision);
-                    let galley =
-                        painter_all.layout_no_wrap(label, FontId::monospace(10.0), pal::TEXT);
-                    let tag = Rect::from_min_size(
-                        pos2(axis_rect.min.x + 4.0, hp.y - 8.5),
-                        vec2(axis_rect.width() - 6.0, 17.0),
-                    );
-                    painter_all.rect_filled(tag, CornerRadius::same(2), pal::BORDER2);
-                    painter_all.galley(
-                        pos2(
-                            tag.max.x - 4.0 - galley.size().x,
-                            hp.y - galley.size().y * 0.5,
-                        ),
-                        galley,
-                        pal::TEXT,
-                    );
-                }
-
-                // 高亮蜡烛
-                let highlight = Rect::from_min_size(
-                    pos2(x_c - BAR_W * 0.5, body.min.y),
-                    vec2(BAR_W, body.height()),
-                );
-                painter_all.rect_filled(
-                    highlight,
-                    CornerRadius::ZERO,
-                    Color32::WHITE.gamma_multiply(0.04),
-                );
-
-                // OHLCV 提示框
-                let c = candles[index];
-                let up = c.close >= c.open;
-                let accent = if up { pal::UP } else { pal::DOWN };
-                let lines = vec![
-                    TooltipLine {
-                        text: fmt_ts(c.time, tooltip_time_pattern(interval)),
-                        color: pal::TEXT,
-                    },
-                    TooltipLine {
-                        text: format!("开 {}", fmt_price(c.open, precision)),
-                        color: pal::TEXT,
-                    },
-                    TooltipLine {
-                        text: format!("高 {}", fmt_price(c.high, precision)),
-                        color: pal::TEXT,
-                    },
-                    TooltipLine {
-                        text: format!("低 {}", fmt_price(c.low, precision)),
-                        color: pal::TEXT,
-                    },
-                    TooltipLine {
-                        text: format!("收 {}", fmt_price(c.close, precision)),
-                        color: accent,
-                    },
-                    TooltipLine {
-                        text: format!("量 {}", c.volume.map_or_else(|| "—".to_owned(), fmt_volume)),
-                        color: pal::SUB,
-                    },
-                ];
-                draw_tooltip(&painter_all, rect, hp, &lines, 10.5);
-            }
+        // 轴标签
+        let time_text = fmt_ts(
+            candles[index].time,
+            time_label_pattern(interval, time_precision),
+        );
+        let t_galley = painter_all.layout_no_wrap(time_text, FontId::monospace(10.0), pal::TEXT);
+        let tag_w = t_galley.size().x + 10.0;
+        let tag_x = clamp_label_x(x_c, tag_w * 0.5, time_rect.min.x, time_rect.max.x);
+        painter_all.rect_filled(
+            Rect::from_min_size(
+                pos2(tag_x - tag_w * 0.5, time_rect.min.y + 2.0),
+                vec2(tag_w, time_rect.height() - 4.0),
+            ),
+            CornerRadius::same(2),
+            pal::BORDER2,
+        );
+        painter_all.galley(
+            pos2(
+                tag_x - t_galley.size().x * 0.5,
+                time_rect.center().y - t_galley.size().y * 0.5,
+            ),
+            t_galley,
+            pal::TEXT,
+        );
+        if price_rect.contains(hp) {
+            let p = price_at(hp.y);
+            let label = fmt_price(p, precision);
+            let galley = painter_all.layout_no_wrap(label, FontId::monospace(10.0), pal::TEXT);
+            let tag = Rect::from_min_size(
+                pos2(axis_rect.min.x + 4.0, hp.y - 8.5),
+                vec2(axis_rect.width() - 6.0, 17.0),
+            );
+            painter_all.rect_filled(tag, CornerRadius::same(2), pal::BORDER2);
+            painter_all.galley(
+                pos2(
+                    tag.max.x - 4.0 - galley.size().x,
+                    hp.y - galley.size().y * 0.5,
+                ),
+                galley,
+                pal::TEXT,
+            );
         }
+
+        // 高亮蜡烛
+        let highlight = Rect::from_min_size(
+            pos2(x_c - BAR_W * 0.5, body.min.y),
+            vec2(BAR_W, body.height()),
+        );
+        painter_all.rect_filled(
+            highlight,
+            CornerRadius::ZERO,
+            Color32::WHITE.gamma_multiply(0.04),
+        );
+
+        // OHLCV 提示框
+        let c = candles[index];
+        let up = c.close >= c.open;
+        let accent = if up { pal::UP } else { pal::DOWN };
+        let lines = vec![
+            TooltipLine {
+                text: fmt_ts(c.time, tooltip_time_pattern(interval, time_precision)),
+                color: pal::TEXT,
+            },
+            TooltipLine {
+                text: format!("开 {}", fmt_price(c.open, precision)),
+                color: pal::TEXT,
+            },
+            TooltipLine {
+                text: format!("高 {}", fmt_price(c.high, precision)),
+                color: pal::TEXT,
+            },
+            TooltipLine {
+                text: format!("低 {}", fmt_price(c.low, precision)),
+                color: pal::TEXT,
+            },
+            TooltipLine {
+                text: format!("收 {}", fmt_price(c.close, precision)),
+                color: accent,
+            },
+            TooltipLine {
+                text: format!("量 {}", c.volume.map_or_else(|| "—".to_owned(), fmt_volume)),
+                color: pal::SUB,
+            },
+        ];
+        draw_tooltip(&painter_all, rect, hp, &lines, 10.5);
     }
 
     // 滚动条交互结果写回（x_of 闭包生命周期已结束）。
     view.scroll_x = new_scroll_x;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_price_ranges_produce_bounded_increasing_ticks() {
+        for base in [10.0, 1e308, f64::MAX, f64::from_bits(1)] {
+            let (lo, hi) = padded_price_range(base, base);
+            assert!(lo.is_finite() && hi.is_finite() && hi > lo, "base={base}");
+
+            let ticks = price_ticks(lo, hi);
+            assert!(!ticks.is_empty(), "base={base} 应至少有一个刻度");
+            assert!(ticks.len() <= MAX_PRICE_TICKS);
+            assert!(ticks.iter().all(|tick| tick.is_finite()));
+            assert!(ticks.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
+
+    #[test]
+    fn ordinary_flat_price_keeps_readable_axis_range() {
+        let (lo, hi) = padded_price_range(10.0, 10.0);
+        assert!((lo - 8.88).abs() < 1e-9);
+        assert!((hi - 11.12).abs() < 1e-9);
+        assert_eq!(price_ticks(lo, hi), vec![9.0, 9.5, 10.0, 10.5, 11.0]);
+    }
+
+    #[test]
+    fn invalid_price_range_uses_safe_fallback() {
+        let (lo, hi) = padded_price_range(f64::NAN, f64::INFINITY);
+        assert_eq!((lo, hi), (-1.0, 1.0));
+        assert!(!price_ticks(lo, hi).is_empty());
+    }
+
+    #[test]
+    fn custom_interval_time_format_follows_source_precision() {
+        assert_eq!(
+            time_label_pattern(IntervalId::Custom, TimePrecision::DateTime),
+            "%m-%d %H:%M"
+        );
+        assert_eq!(
+            tooltip_time_pattern(IntervalId::Custom, TimePrecision::DateTime),
+            "%Y-%m-%d %H:%M"
+        );
+        assert_eq!(
+            time_label_pattern(IntervalId::Custom, TimePrecision::Date),
+            "%Y-%m-%d"
+        );
+        assert_eq!(
+            tooltip_time_pattern(IntervalId::Custom, TimePrecision::Date),
+            "%Y-%m-%d"
+        );
+    }
+
+    #[test]
+    fn extreme_flat_candle_draws_one_egui_frame() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let candles = [Candle {
+            time: 1_717_372_800,
+            open: 1e308,
+            high: 1e308,
+            low: 1e308,
+            close: 1e308,
+            volume: Some(1.0),
+        }];
+
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut view = crate::state::CandleView::default();
+                draw_candles(
+                    ui,
+                    ui.max_rect(),
+                    &candles,
+                    &mut view,
+                    CandleFormat {
+                        interval: IntervalId::D1,
+                        time_precision: TimePrecision::DateTime,
+                        precision: 0,
+                    },
+                    false,
+                );
+            });
+        });
+        output.textures_delta.clear();
+    }
 }

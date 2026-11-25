@@ -4,13 +4,13 @@
 //! （原应用逆向算法，经 24 根真数据基线 T1/T2/T3 验证）：LP 逐格状态机 +
 //! 尖端桶量分配，点数图（XO）与量数图（量数）共享同一骨架。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use egui::{pos2, Align2, Color32, CornerRadius, FontId, PointerButton, Rect, Sense, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, PointerButton, Rect, Sense, Vec2, pos2};
 use thiserror::Error;
 
-use crate::model::market::{fmt_price, fmt_ts, Candle, ChartType};
+use crate::model::market::{Candle, ChartType, fmt_price, fmt_ts};
 use crate::theme::palette as pal;
 
 // ===========================================================================
@@ -70,7 +70,7 @@ pub const DEFAULT_REVERSAL: u32 = 1;
 pub const ATR_PERIOD: usize = 100;
 /// 自动箱格值取整允许的最大相对误差（2%）。
 pub const BOX_MAX_ERROR: f64 = 0.02;
-/// 价格行数上限，超过时提示增大箱格值。
+/// 价格行数上限，超过时拒绝计算并提示增大箱格值。
 pub const MAX_PRICE_ROWS: usize = 240;
 
 #[derive(Debug, Error)]
@@ -83,6 +83,12 @@ pub enum PfError {
     MissingVolume,
     #[error("箱格值必须是大于 0 的有限数值（0 或留空表示自动计算）")]
     InvalidBox(f64),
+    #[error("价格行数超过 {limit} 行保护上限，请增大箱格值")]
+    TooManyRows { limit: usize },
+    #[error("价格与箱格值换算超出可表示范围，请增大箱格值")]
+    PriceLevelOverflow,
+    #[error("反转格数超出可表示范围：{0}")]
+    InvalidReversal(u32),
     #[error("无法计算 ATR({period})（数据不足或行情无波动），无法自动格值")]
     AtrUnavailable { period: usize },
 }
@@ -121,14 +127,12 @@ impl PointFigureResult {
 }
 
 /// 价格 → 整数价格格（行 r 覆盖价格带 [r*格值, (r+1)*格值)；与范本 row_of 一致）。
-pub fn price_level(price: f64, box_value: f64) -> i32 {
-    (price / box_value + 1e-9).floor() as i32
-}
-
-/// 阈值圆整到 2 位小数（范本 `rnd`：原应用会话配置值，消除 2dp 格值下的浮点噪声）。
-/// 经格式化再解析实现十进制正确舍入，与 Python `round(x, 2)` 逐位一致。
-fn rnd(x: f64) -> f64 {
-    format!("{x:.2}").parse().unwrap_or(x)
+fn checked_price_level(price: f64, box_value: f64) -> Result<i32, PfError> {
+    let level = (price / box_value + 1e-9).floor();
+    if !level.is_finite() || level < i32::MIN as f64 || level > i32::MAX as f64 {
+        return Err(PfError::PriceLevelOverflow);
+    }
+    Ok(level as i32)
 }
 
 /// 半数偶舍入（与 Python `round` 一致，用于量数换算）。
@@ -148,6 +152,14 @@ pub fn level_price(level: i32, box_value: f64) -> f64 {
     level as f64 * box_value
 }
 
+fn touches_or_above(price: f64, row: i32, box_value: f64) -> bool {
+    price >= level_price(row, box_value).next_down()
+}
+
+fn touches_or_below(price: f64, row: i32, box_value: f64) -> bool {
+    price <= level_price(row, box_value).next_up()
+}
+
 /// ATR：末 `min(period, len)` 个真实波幅（TR）的简单平均。TR 首 bar 取
 /// high−low，其后取 max(high−low, |high−前收|, |low−前收|)。数据为空、
 /// 含非法数值（含倒挂高低价）或周期为 0 返回 None。
@@ -155,7 +167,7 @@ pub fn atr_value(candles: &[Candle], period: usize) -> Option<f64> {
     if candles.is_empty() || period == 0 {
         return None;
     }
-    let mut trs = Vec::with_capacity(candles.len());
+    let mut trs = VecDeque::with_capacity(period.min(candles.len()));
     for (i, c) in candles.iter().enumerate() {
         if !(c.high.is_finite() && c.low.is_finite() && c.close.is_finite()) {
             return None;
@@ -171,10 +183,13 @@ pub fn atr_value(candles: &[Candle], period: usize) -> Option<f64> {
         if !tr.is_finite() || tr < 0.0 {
             return None;
         }
-        trs.push(tr);
+        trs.push_back(tr);
+        if trs.len() > period {
+            trs.pop_front();
+        }
     }
-    let count = period.min(trs.len());
-    Some(trs[trs.len() - count..].iter().sum::<f64>() / count as f64)
+    let count = trs.len();
+    Some(trs.iter().sum::<f64>() / count as f64)
 }
 
 /// 范本 `calculate_box` 的移植：按允许的最大相对取整误差反推小数位数。
@@ -184,30 +199,46 @@ pub fn atr_value(candles: &[Candle], period: usize) -> Option<f64> {
 /// 位数四舍五入（Rust 浮点格式化与 Python `round` 同为半数偶舍入）。
 /// atr 非有限 / 非正，或 max_error 不在 (0, 0.5) 内返回 None。
 pub fn calculate_box(atr: f64, max_error: f64) -> Option<f64> {
+    const MAX_DECIMAL_PLACES: f64 = 324.0;
+
     if !atr.is_finite() || atr <= 0.0 || !(max_error > 0.0 && max_error < 0.5) {
         return None;
     }
-    let digits = 0f64.max(-(2.0 * atr * max_error).log10().floor()) as usize;
+    let scaled = 2.0 * atr * max_error;
+    if scaled == 0.0 || scaled.is_nan() {
+        return None;
+    }
+    let digits = if scaled.is_infinite() {
+        0.0
+    } else {
+        0f64.max(-(scaled.log10().floor()))
+    };
+    if !digits.is_finite() || digits > MAX_DECIMAL_PLACES {
+        return None;
+    }
+    let digits = digits as usize;
     format!("{atr:.digits$}").parse().ok()
 }
 
 /// 自动箱格值：ATR(100) 经 [`calculate_box`] 按最大相对误差 2% 取整，
-/// 并按品种精度设置下限（引擎阈值语义按 2 位小数圆整，格值不得低于
-/// 最小报价单位，否则行阈值塌缩）。
+/// 按品种最小报价单位设置下限，且下限不超过数据中的实际价格量级。
 pub fn auto_box_value(candles: &[Candle], precision: u32) -> Result<f64, PfError> {
     let atr =
         atr_value(candles, ATR_PERIOD).ok_or(PfError::AtrUnavailable { period: ATR_PERIOD })?;
     let box_value =
         calculate_box(atr, BOX_MAX_ERROR).ok_or(PfError::AtrUnavailable { period: ATR_PERIOD })?;
     let min_box = 10f64.powi(-(precision as i32));
-    Ok(box_value.max(min_box))
-}
-
-/// 行 k 的格值线价格（2 位小数规整，对应范本阈值语义 `rnd(行×格值)`）。
-/// 阈值恒由整数行号直接求得，不含逐步累加的浮点漂移；行号本身恒为整数，
-/// 故落格连续——任意格值（含自动 ATR 格值这类非 2 位小数）都不会跳行。
-fn line_price(row: i32, box_value: f64) -> f64 {
-    rnd(row as f64 * box_value)
+    let price_scale = candles
+        .iter()
+        .flat_map(|c| [c.open, c.high, c.low, c.close])
+        .filter_map(|price| {
+            let magnitude = price.abs();
+            (magnitude.is_finite() && magnitude > 0.0).then_some(magnitude)
+        })
+        .min_by(f64::total_cmp)
+        .map(|price| 10f64.powi(price.log10().floor() as i32))
+        .unwrap_or(min_box);
+    Ok(box_value.max(min_box.min(price_scale)))
 }
 
 /// 计算点数列（范本 `wyckoff_chart.build_columns` 的移植，LP 以整数行号表示）。
@@ -223,6 +254,7 @@ fn line_price(row: i32, box_value: f64) -> f64 {
 ///   否则原列继续（可混合方向）；同行重复放格去重、保留先到方向。
 /// - 量分配（尖端桶）：每 bar 量进当前列最新格的桶；bar 创建新格时先把桶
 ///   冲入旧尖端格，再以本 bar 量为新格桶初值；多格 bar 全部计入最后一个格。
+/// - 行号溢出或总行数超过 `MAX_PRICE_ROWS` 时立即失败，避免逐格计算失控。
 pub fn compute_point_figure(
     candles: &[Candle],
     params: PointFigureParams,
@@ -231,10 +263,13 @@ pub fn compute_point_figure(
     if candles.is_empty() {
         return Err(PfError::EmptyData);
     }
-    if candles
-        .iter()
-        .any(|c| !(c.close.is_finite() && c.volume.is_none_or(|v| v.is_finite())))
-    {
+    if candles.iter().any(|c| {
+        !(c.open.is_finite()
+            && c.high.is_finite()
+            && c.low.is_finite()
+            && c.close.is_finite()
+            && c.volume.is_none_or(|v| v.is_finite()))
+    }) {
         return Err(PfError::NonFinitePrice);
     }
     if !(params.box_value.is_finite() && params.box_value >= 0.0) {
@@ -248,12 +283,13 @@ pub fn compute_point_figure(
     if !(box_value > 0.0 && box_value.is_finite()) {
         return Err(PfError::InvalidBox(box_value));
     }
-    let rev = params.reversal.max(1) as i32;
+    let rev = i32::try_from(params.reversal.max(1))
+        .map_err(|_| PfError::InvalidReversal(params.reversal))?;
     let time_fmt = "%Y-%m-%d %H:%M";
 
     // 种子：LP 行 = floor(首bar最高价/格值)；种子行放一颗种子格。
     let first = &candles[0];
-    let mut lp_row = price_level(first.high, box_value);
+    let mut lp_row = checked_price_level(first.high, box_value)?;
     let mut trend = PfDirection::Up;
     let seed_row = lp_row;
     let mut columns = vec![PointFigureColumn {
@@ -269,39 +305,85 @@ pub fn compute_point_figure(
     let mut tip_row = seed_row;
     let mut bucket = 0.0f64;
 
+    let mut min_seen = seed_row;
+    let mut max_seen = seed_row;
+    let mut push_made = |made: &mut Vec<(i32, PfDirection, bool)>,
+                         row: i32,
+                         direction: PfDirection,
+                         first_flip: bool|
+     -> Result<(), PfError> {
+        let next_min = min_seen.min(row);
+        let next_max = max_seen.max(row);
+        if next_max as i64 - next_min as i64 + 1 > MAX_PRICE_ROWS as i64 {
+            return Err(PfError::TooManyRows {
+                limit: MAX_PRICE_ROWS,
+            });
+        }
+        min_seen = next_min;
+        max_seen = next_max;
+        made.push((row, direction, first_flip));
+        Ok(())
+    };
+
     for (i, bar) in candles.iter().enumerate() {
         let trend_in = trend;
         // (行, 方向, 是否转向首格)，按创建序。
         let mut made: Vec<(i32, PfDirection, bool)> = Vec::new();
         if trend == PfDirection::Up {
-            if bar.high >= line_price(lp_row + 1, box_value) {
+            let next_up = lp_row.checked_add(1).ok_or(PfError::PriceLevelOverflow)?;
+            if touches_or_above(bar.high, next_up, box_value) {
                 // 扩展入口（触发则本 bar 不测转向）。
-                while bar.high >= line_price(lp_row + 1, box_value) {
-                    lp_row += 1;
-                    made.push((lp_row, PfDirection::Up, false));
+                loop {
+                    let next = lp_row.checked_add(1).ok_or(PfError::PriceLevelOverflow)?;
+                    if !touches_or_above(bar.high, next, box_value) {
+                        break;
+                    }
+                    lp_row = next;
+                    push_made(&mut made, lp_row, PfDirection::Up, false)?;
                 }
-            } else if bar.low <= line_price(lp_row - rev, box_value) {
+            } else if touches_or_below(
+                bar.low,
+                lp_row.checked_sub(rev).ok_or(PfError::PriceLevelOverflow)?,
+                box_value,
+            ) {
                 // 转向：LP 不跳变，从当前 LP 逐格下行。
                 trend = PfDirection::Down;
                 let mut first_cell = true;
-                while bar.low <= line_price(lp_row - 1, box_value) {
-                    lp_row -= 1;
-                    made.push((lp_row, PfDirection::Down, first_cell));
+                loop {
+                    let next = lp_row.checked_sub(1).ok_or(PfError::PriceLevelOverflow)?;
+                    if !touches_or_below(bar.low, next, box_value) {
+                        break;
+                    }
+                    lp_row = next;
+                    push_made(&mut made, lp_row, PfDirection::Down, first_cell)?;
                     first_cell = false;
                 }
             }
         } else {
-            if bar.low <= line_price(lp_row - 1, box_value) {
-                while bar.low <= line_price(lp_row - 1, box_value) {
-                    lp_row -= 1;
-                    made.push((lp_row, PfDirection::Down, false));
+            let next_down = lp_row.checked_sub(1).ok_or(PfError::PriceLevelOverflow)?;
+            if touches_or_below(bar.low, next_down, box_value) {
+                loop {
+                    let next = lp_row.checked_sub(1).ok_or(PfError::PriceLevelOverflow)?;
+                    if !touches_or_below(bar.low, next, box_value) {
+                        break;
+                    }
+                    lp_row = next;
+                    push_made(&mut made, lp_row, PfDirection::Down, false)?;
                 }
-            } else if bar.high >= line_price(lp_row + rev, box_value) {
+            } else if touches_or_above(
+                bar.high,
+                lp_row.checked_add(rev).ok_or(PfError::PriceLevelOverflow)?,
+                box_value,
+            ) {
                 trend = PfDirection::Up;
                 let mut first_cell = true;
-                while bar.high >= line_price(lp_row + 1, box_value) {
-                    lp_row += 1;
-                    made.push((lp_row, PfDirection::Up, first_cell));
+                loop {
+                    let next = lp_row.checked_add(1).ok_or(PfError::PriceLevelOverflow)?;
+                    if !touches_or_above(bar.high, next, box_value) {
+                        break;
+                    }
+                    lp_row = next;
+                    push_made(&mut made, lp_row, PfDirection::Up, first_cell)?;
                     first_cell = false;
                 }
             }
@@ -493,7 +575,8 @@ pub struct PfMeasurement {
 /// - 锚2（最右有效列内扫描）：下跌在 [锚1, max_level] 取最大放置 level（上方高点）；
 ///   上涨在 [min_level, 选区最大 level] 取最小放置 level（下方低点）；与锚1 相同去重。
 /// - 目标 level = 锚 ± d（上涨 + / 下跌 −），价格 = level_price(目标行)；
-///   任一目标行不存在（高于 max_level 或低于 0）即 out_of_range。
+///   任一目标行不存在（高于 max_level 或低于 0）即 out_of_range，
+///   行号运算溢出同样按目标行不存在处理。
 ///   内容下方的延伸行由视口网格呈现，是否可达由绘制层按视口判定。
 pub fn measure_selection(
     result: &PointFigureResult,
@@ -545,26 +628,50 @@ pub fn measure_selection(
     };
 
     let sign: i32 = if rise { 1 } else { -1 };
+    // 目标行 = 锚 ± d。d 超出 i32 或行号加法溢出时目标行必然不存在（高于最高行 /
+    // 低于零价）：按越界处理，并把该目标钉到紧邻的不存在行，绘制层沿用对
+    // 越界目标的提示。
+    let project = |anchor: i32| -> (i32, bool) {
+        match i32::try_from(d)
+            .ok()
+            .and_then(|d| sign.checked_mul(d))
+            .and_then(|offset| anchor.checked_add(offset))
+        {
+            Some(level) => (level, false),
+            None => (
+                if rise {
+                    result.max_level.saturating_add(1)
+                } else {
+                    -1
+                },
+                true,
+            ),
+        }
+    };
+    let (target, overflow) = project(anchor1);
     let mut targets = vec![PfTarget {
         anchor_level: anchor1,
-        target_level: anchor1 + sign * d as i32,
-        price: level_price(anchor1 + sign * d as i32, result.box_value),
+        target_level: target,
+        price: level_price(target, result.box_value),
         secondary: false,
     }];
-    if let Some(sec) = sec {
-        if sec != anchor1 {
-            targets.push(PfTarget {
-                anchor_level: sec,
-                target_level: sec + sign * d as i32,
-                price: level_price(sec + sign * d as i32, result.box_value),
-                secondary: true,
-            });
-        }
+    let mut out_of_range = overflow;
+    if let Some(sec) = sec
+        && sec != anchor1
+    {
+        let (target, overflow) = project(sec);
+        out_of_range |= overflow;
+        targets.push(PfTarget {
+            anchor_level: sec,
+            target_level: target,
+            price: level_price(target, result.box_value),
+            secondary: true,
+        });
     }
     // 网格铺满视口后，内容下方行在内容不足一屏时真实存在；此处只标记
     // 「目标行根本不存在」的越界（高于最高行 / 低于零价），满屏时低于
     // 内容底部的不可达行由绘制层按视口补充判定。
-    let out_of_range = targets
+    out_of_range |= targets
         .iter()
         .any(|t| t.target_level < 0 || t.target_level > result.max_level);
 
@@ -743,13 +850,13 @@ pub fn draw_pf(
                 pf.selection_anchor = Some(cell_at(p, scroll));
                 pf.measurement = None;
             }
-            if resp.dragged_by(PointerButton::Primary) {
-                if let Some(anchor) = pf.selection_anchor {
-                    let end = cell_at(p, scroll);
-                    pf.selection = Some(PfSelection::from_points(anchor, end));
-                    pf.selection_ends = Some((anchor, end));
-                    pf.measurement = None;
-                }
+            if resp.dragged_by(PointerButton::Primary)
+                && let Some(anchor) = pf.selection_anchor
+            {
+                let end = cell_at(p, scroll);
+                pf.selection = Some(PfSelection::from_points(anchor, end));
+                pf.selection_ends = Some((anchor, end));
+                pf.measurement = None;
             }
         }
         if resp.drag_stopped_by(PointerButton::Primary) {
@@ -892,6 +999,8 @@ pub fn draw_pf(
             painter.line_segment([pos2(view.min.x, y), pos2(view.max.x, y)], grid_stroke);
         }
     }
+    let grid_rect = Rect::from_min_max(view.min, pos2(view.max.x, grid_bottom.max(view.min.y)));
+    let grid_painter = ui.painter_at(grid_rect);
 
     // ---- 价格格（X / O / 量数；按每格创建方向呈现）----
     for c in c0..=c1 {
@@ -905,7 +1014,7 @@ pub fn draw_pf(
             let y = view.min.y + PAD_TOP + r as f32 * CELL_H - scroll.y;
             let cell = Rect::from_min_size(pos2(x, y), Vec2::new(CELL_W, CELL_H));
             match mode {
-                PfMode::XO => draw_xo_cell(&painter, cell, *cell_dir),
+                PfMode::XO => draw_xo_cell(&grid_painter, cell, *cell_dir),
                 PfMode::VolumeNumber => {
                     let vn = volume_number(col, level, result.max_cell_volume);
                     let color = if vn == 0 {
@@ -913,7 +1022,7 @@ pub fn draw_pf(
                     } else {
                         cell_dir.color()
                     };
-                    painter.text(
+                    grid_painter.text(
                         cell.center(),
                         Align2::CENTER_CENTER,
                         format!("{vn:02}"),
@@ -933,12 +1042,12 @@ pub fn draw_pf(
         let y1 =
             view.min.y + PAD_TOP + (result.max_level - sel.level0 + 1) as f32 * CELL_H - scroll.y;
         let rect = Rect::from_min_max(pos2(x0.min(x1), y0.min(y1)), pos2(x0.max(x1), y0.max(y1)));
-        painter.rect_filled(
+        grid_painter.rect_filled(
             rect,
             CornerRadius::same(2),
             pal::ACCENT.gamma_multiply(0.13),
         );
-        painter.rect_stroke(
+        grid_painter.rect_stroke(
             rect,
             CornerRadius::same(2),
             crate::charts::grid_chart::stroke(1.0, pal::ACCENT),
@@ -1555,6 +1664,11 @@ mod tests {
         let tiny = vec![candle(1, 1.0, 1.005, 0.995, 1.002, 1.0)];
         let result = compute_point_figure(&tiny, AUTO, 2).expect("计算成功");
         assert!((result.box_value - 0.01).abs() < 1e-12);
+
+        // 低于 6 位小数的品种仍能使用与价格量级相称的格值。
+        let tiny_crypto = vec![candle(1, 1.2e-7, 1.4e-7, 1.1e-7, 1.3e-7, 1.0)];
+        let box_value = auto_box_value(&tiny_crypto, 6).expect("有效微小价格应可计算");
+        assert!((box_value - 1e-7).abs() < 1e-20, "{box_value}");
     }
 
     #[test]
@@ -1565,12 +1679,13 @@ mod tests {
         assert_eq!(calculate_box(0.03, 0.02), Some(0.03)); // 0.0012 → 3 位
         assert_eq!(calculate_box(19.3 / 6.0, 0.02), Some(3.2)); // 0.1287 → 1 位
         assert_eq!(calculate_box(0.016, 0.02), Some(0.016)); // 0.00064 → 4 位
-                                                             // 非法输入返回 None（对应范本的 ValueError）。
+        // 非法输入返回 None（对应范本的 ValueError）。
         assert_eq!(calculate_box(0.0, 0.02), None);
         assert_eq!(calculate_box(-1.0, 0.02), None);
         assert_eq!(calculate_box(f64::NAN, 0.02), None);
         assert_eq!(calculate_box(1.0, 0.0), None);
         assert_eq!(calculate_box(1.0, 0.5), None);
+        assert_eq!(calculate_box(f64::from_bits(1), 0.02), None);
     }
 
     #[test]
@@ -1608,6 +1723,59 @@ mod tests {
         assert!(matches!(
             compute_point_figure(&flat, AUTO, 2),
             Err(PfError::AtrUnavailable { period: 100 })
+        ));
+
+        let subnormal = vec![candle(
+            1,
+            f64::from_bits(1),
+            f64::from_bits(2),
+            f64::from_bits(1),
+            f64::from_bits(1),
+            1.0,
+        )];
+        assert!(matches!(
+            compute_point_figure(&subnormal, AUTO, 2),
+            Err(PfError::AtrUnavailable { period: 100 })
+        ));
+    }
+
+    #[test]
+    fn price_row_limits_and_level_overflow_are_rejected() {
+        let first = candle(1, 1.0, 1.0, 1.0, 1.0, 1.0);
+        let at_limit = vec![first, candle(2, 1.0, 240.0, 1.0, 1.0, 1.0)];
+        let result = compute_point_figure(&at_limit, BOX, 2).expect("240 行应允许");
+        assert_eq!(result.price_rows(), MAX_PRICE_ROWS);
+
+        let over_limit = vec![first, candle(2, 1.0, 241.0, 1.0, 1.0, 1.0)];
+        assert!(matches!(
+            compute_point_figure(&over_limit, BOX, 2),
+            Err(PfError::TooManyRows {
+                limit: MAX_PRICE_ROWS
+            })
+        ));
+
+        let flat = vec![candle(1, 100.0, 100.0, 100.0, 100.0, 1.0)];
+        let flat_result = compute_point_figure(
+            &flat,
+            PointFigureParams {
+                box_value: 0.000001,
+                reversal: 1,
+            },
+            2,
+        )
+        .expect("平直数据只占种子行，不应因小格值产生额外价格行");
+        assert_eq!(flat_result.price_rows(), 1);
+        assert_eq!(flat_result.columns[0].cell_dirs.len(), 1);
+        assert!(matches!(
+            compute_point_figure(
+                &flat,
+                PointFigureParams {
+                    box_value: 0.000000000001,
+                    reversal: 1,
+                },
+                2,
+            ),
+            Err(PfError::PriceLevelOverflow)
         ));
     }
 
@@ -1777,10 +1945,24 @@ mod tests {
             candle(1, 3330.00, 3360.00, 3300.00, 3350.00, 100.0),
             // 上扩 67 行（≥3400.72）；l=3300 若误测转向会立即翻转。
             candle(2, 3355.00, 3420.00, 3300.00, 3410.00, 100.0),
-            // l=3349.97 恰触 66 行格值线 → 反转，新列首格 O66。
-            candle(3, 3380.00, 3350.00, 3349.97, 3350.00, 100.0),
-            // l=3299.21 恰触 65 行格值线 → O65（漂移实现会跳过此行）。
-            candle(4, 3320.00, 3300.00, 3299.21, 3300.00, 100.0),
+            // l 恰触未圆整的 66 行格值线 → 反转，新列首格 O66。
+            candle(
+                3,
+                3380.00,
+                3350.00,
+                level_price(66, box_value),
+                3350.00,
+                100.0,
+            ),
+            // l 恰触未圆整的 65 行格值线 → O65（漂移实现会跳过此行）。
+            candle(
+                4,
+                3320.00,
+                3300.00,
+                level_price(65, box_value),
+                3300.00,
+                100.0,
+            ),
             // 大跌至 l=3040.69 → O64..O60 逐行连续；60 行格值线 3045.42 挡住 59 行。
             candle(5, 3200.00, 3200.00, 3040.69, 3050.00, 100.0),
         ];
@@ -1815,28 +1997,126 @@ mod tests {
         assert_eq!(result.max_level, 67);
     }
 
-    /// 列内格逐行连续（无空洞）——任意格值下的结构不变量。
     #[test]
-    fn columns_are_row_contiguous_for_arbitrary_boxes() {
-        let box_values = [50.757083333333336, 0.005, 7.777, 123.456, 0.1];
-        for box_value in box_values {
-            let candles = parse_bars(GOLDEN_CSV);
+    fn small_forex_boxes_use_exact_price_thresholds() {
+        let box_value = 0.0005;
+        for (high, expected_max) in [(1.0868, 2173), (1.0912, 2182)] {
+            let candles = vec![
+                candle(0, 1.08, 1.08, 1.08, 1.08, 1.0),
+                candle(1, 1.084, high, 1.083, high - 0.0001, 1.0),
+            ];
             let result = compute_point_figure(
                 &candles,
                 PointFigureParams {
                     box_value,
                     reversal: 1,
                 },
-                2,
+                5,
             )
-            .expect("计算成功");
-            for (ci, col) in result.columns.iter().enumerate() {
-                let span = col.end_level - col.start_level + 1;
-                assert_eq!(
-                    col.cell_dirs.len() as i32,
-                    span,
-                    "box={box_value} col{ci} 列内跳行"
-                );
+            .expect("外汇小格值应可计算");
+            assert_eq!(result.max_level, expected_max, "high={high}");
+            assert!(level_price(result.max_level, box_value) <= high);
+            assert!(level_price(result.max_level + 1, box_value) > high);
+        }
+    }
+
+    #[test]
+    fn exact_decimal_grid_touch_is_not_lost_to_float_rounding() {
+        let box_value = 0.00055;
+        assert!(1.11760 < level_price(2032, box_value));
+        let candles = vec![
+            candle(0, 1.117, 1.117, 1.117, 1.117, 1.0),
+            candle(1, 1.1171, 1.1171, 1.117, 1.1171, 1.0),
+            candle(2, 1.1171, 1.11760, 1.1171, 1.1175, 1.0),
+        ];
+        let result = compute_point_figure(
+            &candles,
+            PointFigureParams {
+                box_value,
+                reversal: 1,
+            },
+            5,
+        )
+        .expect("精确触及格值线应可计算");
+        assert_eq!(result.columns.last().unwrap().end_level, 2032);
+    }
+
+    #[test]
+    fn one_ulp_touch_covers_both_directions_without_crossing_grid_lines() {
+        let box_value = 0.00055;
+        let line = level_price(2032, box_value);
+        let one_bit_above = line.next_up();
+        let one_bit_below = line.next_down();
+        let two_bits_above = one_bit_above.next_up();
+        let two_bits_below = one_bit_below.next_down();
+        assert!(touches_or_below(one_bit_above, 2032, box_value));
+        assert!(touches_or_above(one_bit_below, 2032, box_value));
+        assert!(!touches_or_below(two_bits_above, 2032, box_value));
+        assert!(!touches_or_above(two_bits_below, 2032, box_value));
+    }
+
+    #[test]
+    fn highest_cell_stays_within_high_for_small_and_auto_boxes() {
+        for box_value in [0.0005, 0.001] {
+            let candles = vec![
+                candle(0, 1.08, 1.08, 1.08, 1.08, 1.0),
+                candle(1, 1.084, 1.0912, 1.083, 1.09, 1.0),
+            ];
+            let result = compute_point_figure(
+                &candles,
+                PointFigureParams {
+                    box_value,
+                    reversal: 1,
+                },
+                5,
+            )
+            .expect("小格值应可计算");
+            assert!(level_price(result.max_level, result.box_value) <= 1.0912);
+        }
+
+        let mut candles: Vec<Candle> = (0..100)
+            .map(|time| candle(time, 1.08, 1.0805, 1.08, 1.08, 1.0))
+            .collect();
+        candles.push(candle(100, 1.086, 1.0912, 1.085, 1.09, 1.0));
+        let result = compute_point_figure(
+            &candles,
+            PointFigureParams {
+                box_value: 0.0,
+                reversal: 1,
+            },
+            5,
+        )
+        .expect("自动格值应可计算");
+        assert!(result.box_was_auto);
+        assert!(level_price(result.max_level, result.box_value) <= 1.0912);
+    }
+
+    /// 列内格逐行连续（无空洞）——任意格值下的结构不变量。
+    #[test]
+    fn columns_are_row_contiguous_for_arbitrary_boxes() {
+        let box_values = [50.757083333333336, 0.005, 7.777, 123.456, 0.1];
+        for box_value in box_values {
+            let candles = parse_bars(GOLDEN_CSV);
+            match compute_point_figure(
+                &candles,
+                PointFigureParams {
+                    box_value,
+                    reversal: 1,
+                },
+                2,
+            ) {
+                Ok(result) => {
+                    for (ci, col) in result.columns.iter().enumerate() {
+                        let span = col.end_level - col.start_level + 1;
+                        assert_eq!(
+                            col.cell_dirs.len() as i32,
+                            span,
+                            "box={box_value} col{ci} 列内跳行"
+                        );
+                    }
+                }
+                Err(PfError::TooManyRows { .. }) => {}
+                Err(error) => panic!("box={box_value} 出现意外错误：{error}"),
             }
         }
     }
@@ -2034,6 +2314,150 @@ mod tests {
         // 常规转向下目标 60 / 62 ≥ 0 → 不越界。
         let m2 = measure_selection(&result, sel, 3, false).expect("测量成功");
         assert!(!m2.out_of_range);
+    }
+
+    #[test]
+    fn measure_flags_row_overflow_without_panic() {
+        // 行号贴近 i32::MAX：上涨投射 (i32::MAX − 4) + 9 的行号加法溢出。
+        // 溢出即目标行不存在，应记为越界而不是 panic。
+        let top = i32::MAX - 3;
+        let sel_level = top - 1;
+        let mut cols = vec![cell_col(&[sel_level]), cell_col(&[sel_level])];
+        cols.push(cell_col(&[sel_level, top]));
+        let mut result = grid(cols);
+        result.min_level = sel_level;
+        result.max_level = top;
+        let sel = PfSelection {
+            col0: 0,
+            col1: 2,
+            level0: sel_level,
+            level1: sel_level,
+        };
+
+        let m = measure_selection(&result, sel, 3, true).expect("测量成功");
+        assert!(m.out_of_range);
+        assert_eq!(m.targets.len(), 1);
+        assert!(
+            m.targets[0].target_level > result.max_level,
+            "溢出目标按不存在的行记录：{}",
+            m.targets[0].target_level
+        );
+
+        // 未溢出的近顶投射保持真实行号：目标 = (i32::MAX − 4) + 3，高于最高行同样越界。
+        let m = measure_selection(&result, sel, 1, true).expect("测量成功");
+        assert_eq!(m.targets[0].target_level, i32::MAX - 1);
+        assert!(m.out_of_range);
+    }
+
+    #[test]
+    fn measure_flags_reversal_beyond_i32_as_out_of_range() {
+        // 转向值极大时 d 饱和到 u32::MAX，无法用 i32 行号表示：按目标行不存在
+        // 记为越界，不得回绕成相反方向的行号。
+        let mut cols = filler(2);
+        cols.push(cell_col(&[69]));
+        cols.push(cell_col(&[69]));
+        cols.push(cell_col(&[69, 71]));
+        let result = grid(cols);
+        let sel = PfSelection {
+            col0: 2,
+            col1: 4,
+            level0: 69,
+            level1: 69,
+        };
+
+        let m = measure_selection(&result, sel, u32::MAX, false).expect("测量成功");
+        assert_eq!(m.d, u32::MAX);
+        assert!(m.out_of_range);
+        assert_eq!(m.targets.len(), 2);
+        assert!(
+            m.targets.iter().all(|t| t.target_level < 0),
+            "下跌溢出目标按零价之下的行记录：{:?}",
+            m.targets
+        );
+    }
+
+    #[test]
+    fn volume_cells_and_selection_are_clipped_above_volume_pane() {
+        let levels: Vec<i32> = (0..30).collect();
+        let mut column = cell_col(&levels);
+        column.volume = 1.0;
+        for level in levels {
+            column.volume_by_level.insert(level, 1.0);
+        }
+        let result = Arc::new(PointFigureResult {
+            columns: vec![column],
+            box_value: 1.0,
+            box_was_auto: false,
+            reversal: 1,
+            min_level: 0,
+            max_level: 29,
+            max_cell_volume: 1.0,
+            max_column_volume: 1.0,
+        });
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
+        let pane_top = rect.max.y - AXIS_COL_H - VOL_PANE_H;
+        let mut pf = crate::state::PfState {
+            box_value: 1.0,
+            data_id: Some(1),
+            scroll_to_latest: false,
+            selection: Some(PfSelection {
+                col0: 0,
+                col1: 0,
+                level0: 0,
+                level1: 29,
+            }),
+            ..Default::default()
+        };
+        pf.sel_params = Some((pf.box_value.to_bits(), pf.reversal, pf.data_id));
+
+        for (case, scroll_y) in [0.0, 11.0, 10_000.0].into_iter().enumerate() {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            pf.scroll = Vec2::new(0.0, scroll_y);
+            pf.scroll_to_latest = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_pf(ui, rect, &result, PfMode::VolumeNumber, &mut pf, 2, false);
+                },
+            );
+            let labels: Vec<(f32, f32)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "99" => Some((
+                        text.pos.y + text.galley.size().y * 0.5,
+                        clipped.clip_rect.max.y,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert!(!labels.is_empty(), "case {case} 应有可见量数");
+            if case == 0 {
+                assert!(
+                    labels.iter().any(|(center_y, _)| *center_y > pane_top),
+                    "测试必须构造出旧实现会画进副图的文字中心"
+                );
+            }
+            assert!(
+                labels
+                    .iter()
+                    .all(|(_, clip_bottom)| *clip_bottom <= pane_top + 0.01),
+                "case {case} 的量数裁剪下沿进入副图"
+            );
+            assert!(output.shapes.iter().all(|clipped| {
+                !matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(rect_shape)
+                        if rect_shape.fill == pal::ACCENT.gamma_multiply(0.13)
+                            && clipped.clip_rect.max.y > pane_top + 0.01
+                )
+            }));
+            output.textures_delta.clear();
+        }
     }
 
     /// 混合方向格列：逐格按 (level, dir) 放置（首尾一致性测试用）。

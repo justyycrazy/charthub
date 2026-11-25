@@ -1,8 +1,8 @@
-//! 视觉主题：配色、字体（内置 Noto Sans CJK SC）与 egui 样式。
+//! 视觉主题：配色与 egui 样式；中文和其他缺字由操作系统字体回退。
 
 use std::collections::BTreeMap;
 
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontId, Margin, TextStyle, Vec2};
+use egui::{Color32, CornerRadius, FontId, Margin, TextStyle, Vec2};
 
 use self::palette as pal;
 
@@ -48,36 +48,7 @@ pub fn stroke(width: f32, color: Color32) -> egui::Stroke {
     egui::Stroke::new(width, color)
 }
 
-/// 内置中文字体：Noto Sans SC（简体中文 SubsetOTF，约 8.3MB，SIL OFL 1.1，
-/// 见 assets/fonts/LICENSE-NotoSansCJK.txt）。
-/// 相比完整 CJK 版本（16.4MB）节省约一半体积；覆盖范围由 tests/ui_font_coverage.rs 保证。
-pub const NOTO_SC: &[u8] = include_bytes!("../assets/fonts/NotoSansSC-Regular.otf");
-
-const NOTO_SC_KEY: &str = "noto_sc";
-
-/// 安装字体：Latin 使用 egui 内置字体，中文回退到内置的 Noto Sans CJK SC。
-pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        NOTO_SC_KEY.to_owned(),
-        std::sync::Arc::new(FontData::from_static(NOTO_SC)),
-    );
-    // 界面主字体：中文优先（拉丁字符也由 Noto 覆盖）。
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, NOTO_SC_KEY.to_owned());
-    // 等宽族：拉丁/数字用内置 Hack，中文回退 Noto。
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .push(NOTO_SC_KEY.to_owned());
-    ctx.set_fonts(fonts);
-}
-
-/// 每帧应用样式（幂等）。
+/// 初始化时安装固定样式。
 /// egui 0.37 引入明暗双主题：固定使用深色主题，并把两个主题的样式都覆盖为我们的深色配置。
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);

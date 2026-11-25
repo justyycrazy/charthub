@@ -296,11 +296,7 @@ impl InstrumentRef {
                     ("US", "stock") => MarketSegment::UsStock,
                     ("US", "index") => MarketSegment::UsIndex,
                     ("US", "etf") => MarketSegment::UsEtf,
-                    _ => {
-                        return Err(InstrumentSelectionError::UnsupportedAssetType(
-                            kind.to_owned(),
-                        ));
-                    }
+                    _ => return Err(InstrumentSelectionError::InvalidInstrument),
                 };
                 (AssetType::Stock, Some(segment))
             }
@@ -314,6 +310,19 @@ impl InstrumentRef {
                 (AssetType::Crypto, None)
             }
             _ => {
+                if matches!(
+                    kind,
+                    "stock"
+                        | "index"
+                        | "etf"
+                        | "contract"
+                        | "continuous"
+                        | "weighted-index"
+                        | "forex"
+                        | "crypto"
+                ) {
+                    return Err(InstrumentSelectionError::InvalidInstrument);
+                }
                 return Err(InstrumentSelectionError::UnsupportedAssetType(
                     kind.to_owned(),
                 ));
@@ -343,6 +352,16 @@ impl InstrumentRef {
                 }
             }
         };
+        if let Some(segment) = segment
+            && !Exchange::rows_for_segment(segment)
+                .iter()
+                .flat_map(|row| row.iter())
+                .any(|candidate| *candidate == exchange)
+        {
+            return Err(InstrumentSelectionError::UnsupportedExchange(
+                exchange_code.to_owned(),
+            ));
+        }
         Ok(ChartSelection {
             asset,
             segment,
@@ -366,7 +385,7 @@ impl IntervalId {
     /// 禁用形式显示，不作为可选档位）。
     pub const CALENDAR_ROW: [IntervalId; 3] = [Self::D1, Self::W1, Self::MO1];
 
-    /// 有效周期列表，仅供离线 Mock 与映射测试使用。
+    /// 有效周期列表，仅供确定性测试夹具与映射测试使用。
     #[cfg(test)]
     pub const SELECTABLE: [IntervalId; 10] = [
         Self::M5,
@@ -450,7 +469,7 @@ impl IntervalId {
         }
     }
 
-    /// 由分钟数反查周期（用于从 MT 系导出文件名后缀推断周期）；
+    /// 由分钟数反查周期（文件名后缀与内容周期识别共用）；
     /// 无对应可选变体（如通达信的 45 分钟）返回 None。
     pub fn from_minutes(mins: i64) -> Option<Self> {
         Some(match mins {
@@ -520,12 +539,22 @@ pub fn sanitize_code_input(raw: &str) -> String {
 /// UTC+8 固定偏移（秒）。
 pub const UTC8_OFFSET_SECONDS: i32 = 8 * 3600;
 
-/// 价格按精度格式化。
+/// 价格按精度格式化；会被定点格式舍入为零的非零极小值改用科学计数法。
 pub fn fmt_price(v: f64, precision: u32) -> String {
     if !v.is_finite() {
         return "—".to_owned();
     }
-    format!("{v:.width$}", width = precision as usize)
+    let width = precision as usize;
+    let formatted = format!("{v:.width$}");
+    if v != 0.0
+        && formatted
+            .bytes()
+            .all(|byte| matches!(byte, b'0' | b'.' | b'-'))
+    {
+        format!("{v:.width$e}")
+    } else {
+        formatted
+    }
 }
 
 /// 成交量格式化（中文单位）。
@@ -577,6 +606,16 @@ pub fn filter_by_date_range(
     if from.is_none() && to.is_none() {
         return candles;
     }
+    let covers_all = candles
+        .first()
+        .zip(candles.last())
+        .and_then(|(first, last)| ts_date_utc8(first.time).zip(ts_date_utc8(last.time)))
+        .is_some_and(|(first, last)| {
+            from.is_none_or(|date| date <= first) && to.is_none_or(|date| date >= last)
+        });
+    if candles.is_empty() || covers_all {
+        return candles;
+    }
     std::sync::Arc::new(
         candles
             .iter()
@@ -625,6 +664,27 @@ mod tests {
     }
 
     #[test]
+    fn instrument_reference_rejects_cross_market_exchange_and_namespace() {
+        let cross_market = InstrumentRef::new("HK-SSE-0001", "HK", Some("stock"));
+        assert!(matches!(
+            cross_market.chart_selection(),
+            Err(InstrumentSelectionError::UnsupportedExchange(code)) if code == "SSE"
+        ));
+
+        let wrong_namespace = InstrumentRef::new("GLOBAL-CRYPTO-BTCUSD", "GLOBAL", Some("forex"));
+        assert!(matches!(
+            wrong_namespace.chart_selection(),
+            Err(InstrumentSelectionError::InvalidInstrument)
+        ));
+
+        let unknown = InstrumentRef::new("CN-SSE-0001", "CN", Some("unknown-kind"));
+        assert!(matches!(
+            unknown.chart_selection(),
+            Err(InstrumentSelectionError::UnsupportedAssetType(kind)) if kind == "unknown-kind"
+        ));
+    }
+
+    #[test]
     fn code_input_uppercases_trims_and_filters_to_whitelist() {
         assert_eq!(sanitize_code_input(" \t au/26_01.-x? "), "AU2601.-X");
         assert_eq!(sanitize_code_input(" a u "), "AU");
@@ -665,6 +725,15 @@ mod tests {
     }
 
     #[test]
+    fn price_format_preserves_nonzero_values_below_fixed_precision() {
+        assert_eq!(fmt_price(1.234567, 6), "1.234567");
+        assert_eq!(fmt_price(0.0, 6), "0.000000");
+        assert_eq!(fmt_price(1.235e-7, 6), "1.235000e-7");
+        assert_eq!(fmt_price(-1.235e-7, 6), "-1.235000e-7");
+        assert_eq!(fmt_price(8.0e-6, 6), "0.000008");
+    }
+
+    #[test]
     fn candle_validity_checks_ohlc_relations() {
         let ok = Candle {
             time: 1_717_372_800,
@@ -691,5 +760,39 @@ mod tests {
             ..ok
         };
         assert!(!nan.is_valid());
+    }
+
+    #[test]
+    fn date_filter_reuses_arc_when_range_covers_all_data() {
+        let timestamp = |value| DateTime::parse_from_rfc3339(value).unwrap().timestamp();
+        let first = Candle {
+            time: timestamp("2024-06-03T09:30:00+08:00"),
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close: 10.5,
+            volume: Some(100.0),
+        };
+        let candles = std::sync::Arc::new(vec![
+            first,
+            Candle {
+                time: timestamp("2024-06-04T09:30:00+08:00"),
+                ..first
+            },
+        ]);
+        let from = ts_date_utc8(candles[0].time);
+        let to = ts_date_utc8(candles[1].time);
+
+        let full = filter_by_date_range(candles.clone(), from, to);
+        assert!(std::sync::Arc::ptr_eq(&full, &candles));
+
+        let partial = filter_by_date_range(candles.clone(), from, from);
+        assert!(!std::sync::Arc::ptr_eq(&partial, &candles));
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].time, candles[0].time);
+
+        let empty = std::sync::Arc::new(Vec::new());
+        let filtered_empty = filter_by_date_range(empty.clone(), from, to);
+        assert!(std::sync::Arc::ptr_eq(&filtered_empty, &empty));
     }
 }

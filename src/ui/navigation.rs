@@ -1,11 +1,11 @@
 //! 最左侧导航栏（固定 68px）：Logo、图表、收藏、设置。
 //! 没有“数据源”导航入口。
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Rect, Sense};
+use egui::{Align2, Color32, CornerRadius, FontId, Margin, Rect, Sense, pos2, vec2};
 
 use crate::app::{ChartHubApp, NavMode};
 use crate::theme::palette as pal;
-use crate::ui::widgets::{paint_icon, Icon};
+use crate::ui::widgets::{Icon, paint_icon};
 
 pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     egui::Panel::left("ch_nav")

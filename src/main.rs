@@ -20,13 +20,14 @@ fn main() -> eframe::Result {
             .with_title("ChartHub")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1080.0, 680.0]),
+        system_font_fallback: true,
         ..Default::default()
     };
     eframe::run_native(
         "ChartHub",
         options,
         Box::new(|cc| {
-            theme::install_fonts(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx);
             Ok(Box::new(app::ChartHubApp::new(cc)))
         }),
     )

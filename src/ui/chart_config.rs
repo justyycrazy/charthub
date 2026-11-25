@@ -5,15 +5,15 @@
 use chrono::Datelike;
 use egui::TextStyle;
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense,
+    Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, pos2, vec2,
 };
 
 use crate::app::ChartHubApp;
-use crate::model::market::{Exchange, IntervalId, MarketSegment, ASSET_TYPES};
+use crate::model::market::{ASSET_TYPES, Exchange, IntervalId, MarketSegment};
 use crate::theme::palette as pal;
 use crate::ui::widgets::{
-    chip, icon_button, icon_button_at, paint_icon, popup_menu_entry, section_divider,
-    section_header, status_dot, status_dot_colored, tool_button, Icon,
+    Icon, chip, icon_button, icon_button_at, paint_icon, popup_menu_entry, section_divider,
+    section_header, status_dot, status_dot_colored, tool_button,
 };
 
 pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
@@ -75,7 +75,8 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 .id_salt("left_chart_scroll")
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    body(app, ui);
+                    let tab_id = app.tabs[app.active].id;
+                    ui.push_id(tab_id, |ui| body(app, ui));
                 });
         });
 }
@@ -135,7 +136,12 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 app.start_instrument_resolve();
                 egui::Popup::open_id(ui.ctx(), popup_id);
             }
-            let candidates = app.instrument_candidates_current().to_vec();
+            let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+            let candidates = if popup_open {
+                app.instrument_candidates_current().to_vec()
+            } else {
+                Vec::new()
+            };
             let resolving = app.instrument_resolving_current();
             let popup_frame = egui::Frame::popup(ui.style());
             let horizontal_margin = popup_frame.inner_margin.left + popup_frame.inner_margin.right;
@@ -159,24 +165,28 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui.label(RichText::new("没有匹配候选").size(11.5).color(pal::FAINT));
                         return;
                     }
-                    for candidate in candidates {
-                        let detail = candidate.asset_type.as_deref().unwrap_or("未指定");
-                        let text = RichText::new(format!(
-                            "{} · {} · {detail}",
-                            candidate.instrument, candidate.market
-                        ))
-                        .size(11.0)
-                        .monospace()
-                        .color(pal::TEXT);
-                        let button = egui::Button::new(text)
-                            .wrap_mode(egui::TextWrapMode::Truncate)
-                            .fill(Color32::TRANSPARENT)
-                            .min_size(vec2(ui.available_width(), 24.0));
-                        if ui.add(button).clicked() {
-                            app.apply_instrument_selection(candidate);
-                            ui.close();
-                        }
-                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for candidate in candidates {
+                                let detail = candidate.asset_type.as_deref().unwrap_or("未指定");
+                                let text = RichText::new(format!(
+                                    "{} · {} · {detail}",
+                                    candidate.instrument, candidate.market
+                                ))
+                                .size(11.0)
+                                .monospace()
+                                .color(pal::TEXT);
+                                let button = egui::Button::new(text)
+                                    .wrap_mode(egui::TextWrapMode::Truncate)
+                                    .fill(Color32::TRANSPARENT)
+                                    .min_size(vec2(ui.available_width(), 24.0));
+                                if ui.add(button).clicked() {
+                                    app.apply_instrument_selection(candidate);
+                                    ui.close();
+                                }
+                            }
+                        });
                 });
         });
     }
@@ -186,8 +196,8 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     //      仅本地文件无法识别周期时以禁用形式出现）----
     section_header(ui, "时间周期");
     if csv_pending {
-        // 本地文件周期由导入时推断：MT4 取文件名后缀，无法识别时（含通达信）
-        // 显示为禁用的「未定义」标签。
+        // 本地文件周期由导入时的前两行内容推断；无法识别时显示为禁用的
+        // 「未定义」标签，文件名后缀只参与 MT 品种代码剥离。
         let interval = app.tabs[app.active]
             .draft
             .pending_csv
@@ -201,7 +211,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     }
     section_divider(ui);
 
-    // ---- 3. 日期范围：开始 / 结束两个日历选择框（含端点；空 = 不限制）----
+    // ---- 3. 日期范围：开始 / 结束两个日历选择框（含端点；TapeHub 均须选择）----
     // 本地数据文件路径下日期为文件首末 K 线日期，控件禁用只读展示。
     section_header(ui, "日期范围");
     {
@@ -223,13 +233,13 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
             !csv_pending,
         );
         // 保持开始 ≤ 结束：谁刚被改动，另一个就向它钳制。
-        if let (Some(f), Some(t)) = (draft.date_from, draft.date_to) {
-            if f > t {
-                if draft.date_from != f0 {
-                    draft.date_to = Some(f);
-                } else {
-                    draft.date_from = Some(t);
-                }
+        if let (Some(f), Some(t)) = (draft.date_from, draft.date_to)
+            && f > t
+        {
+            if draft.date_from != f0 {
+                draft.date_to = Some(f);
+            } else {
+                draft.date_from = Some(t);
             }
         }
     }
@@ -280,7 +290,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
             });
         });
     ui.add_space(4.0);
-    // TapeHub 行：右侧箭头打开数据通道单选菜单（仅状态点为绿色时可用）。
+    // TapeHub 行：右侧箭头始终可打开数据通道单选菜单。
     // 本地数据文件导入后隐藏：数据源唯一，只剩数据文件行。
     if !csv_pending {
         egui::Frame::NONE
@@ -309,9 +319,9 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                                 if index == 1 {
                                     ui.separator();
                                 }
-                                let selected = app.tapehub_feed == *feed;
+                                let selected = app.tabs[app.active].draft.feed == *feed;
                                 if popup_menu_entry(ui, feed, selected).clicked() {
-                                    app.tapehub_feed = feed;
+                                    app.tabs[app.active].draft.feed = (*feed).to_owned();
                                     ui.close();
                                 }
                             }
@@ -390,8 +400,8 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         return;
     }
     let loading = app.market_loading_current();
-    let selection_error = app.tabs[app.active].draft.market_selection_error();
-    let enabled = !loading && selection_error.is_none();
+    let confirmation_error = app.tabs[app.active].draft.confirmation_error();
+    let enabled = !loading && confirmation_error.is_none();
     ui.add_space(20.0);
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
@@ -428,7 +438,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     );
     if loading {
         resp.on_hover_text("正在获取 TapeHub 数据");
-    } else if let Some(message) = selection_error {
+    } else if let Some(message) = confirmation_error {
         resp.on_hover_text(message);
     } else if resp.clicked() {
         let _ = app.apply_config(false);

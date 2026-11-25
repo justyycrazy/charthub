@@ -1,6 +1,6 @@
 //! 图表共用绘制辅助：步长、网格线、虚线与提示框。
 
-use egui::{pos2, Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Sense, Shape, Ui, Vec2};
+use egui::{Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Sense, Shape, Ui, Vec2, pos2};
 
 /// 构造线宽 / 颜色描边（显式 `f32` 参数，避免字面量类型回退告警）。
 /// 转发自 [`crate::theme::stroke`]。
@@ -8,18 +8,26 @@ pub use crate::theme::stroke;
 
 /// 计算坐标轴的“好看”步长（1 / 2 / 2.5 / 5 × 10^n）。
 pub fn nice_step(range: f64, target_lines: usize) -> f64 {
-    if range <= 0.0 || target_lines == 0 {
+    if !range.is_finite() || range <= 0.0 || target_lines == 0 {
         return 1.0;
     }
     let raw = range / target_lines as f64;
+    if !raw.is_finite() || raw <= 0.0 {
+        return 1.0;
+    }
     let magnitude = 10f64.powf(raw.abs().log10().floor());
     for m in [1.0, 2.0, 2.5, 5.0, 10.0] {
         let step = m * magnitude;
-        if step >= raw {
+        if step.is_finite() && step > 0.0 && step >= raw {
             return step;
         }
     }
-    10.0 * magnitude
+    let fallback = 10.0 * magnitude;
+    if fallback.is_finite() && fallback > 0.0 {
+        fallback
+    } else {
+        1.0
+    }
 }
 
 /// 水平虚线。
@@ -148,15 +156,15 @@ pub fn draw_scrollbar(
     let pos = scroll / max_scroll * denom;
     let resp = ui.interact(track, id, Sense::click_and_drag());
     let mut new_scroll = scroll;
-    if let Some(p) = resp.interact_pointer_pos() {
-        if resp.dragged() || resp.clicked() {
-            let t = if vertical {
-                (p.y - track.min.y - thumb_len * 0.5) / denom
-            } else {
-                (p.x - track.min.x - thumb_len * 0.5) / denom
-            };
-            new_scroll = (t.clamp(0.0, 1.0) * max_scroll).clamp(0.0, max_scroll);
-        }
+    if let Some(p) = resp.interact_pointer_pos()
+        && (resp.dragged() || resp.clicked())
+    {
+        let t = if vertical {
+            (p.y - track.min.y - thumb_len * 0.5) / denom
+        } else {
+            (p.x - track.min.x - thumb_len * 0.5) / denom
+        };
+        new_scroll = (t.clamp(0.0, 1.0) * max_scroll).clamp(0.0, max_scroll);
     }
     let color = if resp.dragged() {
         crate::theme::palette::ACCENT
@@ -191,6 +199,9 @@ mod tests {
         assert!((nice_step(100.0, 5) - 20.0).abs() < 1e-9);
         assert!((nice_step(10.0, 4) - 2.5).abs() < 1e-9);
         assert_eq!(nice_step(0.0, 5), 1.0);
+        assert_eq!(nice_step(f64::NAN, 5), 1.0);
+        assert_eq!(nice_step(f64::INFINITY, 5), 1.0);
+        assert_eq!(nice_step(f64::NEG_INFINITY, 5), 1.0);
     }
 
     #[test]

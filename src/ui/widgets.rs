@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, Id, Margin, Order, Rect, RichText, Sense, Shape,
-    Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, Id, Margin, Order, Rect, RichText, Sense, Shape, Stroke, Ui,
+    Vec2, pos2, vec2,
 };
 
 use crate::state::{Toast, ToastKind};

@@ -2,12 +2,12 @@
 //! 打开条目会切换到图表分析、恢复配置并自动发起查询。
 
 use egui::TextStyle;
-use egui::{vec2, Align, Color32, CornerRadius, Layout, Margin, RichText};
+use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, vec2};
 
 use crate::app::ChartHubApp;
 use crate::model::favorite::FavoriteItem;
 use crate::theme::palette as pal;
-use crate::ui::widgets::{icon_button, section_divider, section_header, Icon};
+use crate::ui::widgets::{Icon, icon_button, section_divider, section_header};
 
 pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     let collapsed = app.panel_collapsed;

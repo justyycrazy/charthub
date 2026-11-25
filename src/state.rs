@@ -7,11 +7,13 @@ use chrono::Datelike;
 use egui::Vec2;
 
 use crate::model::market::{
-    fmt_ts, AssetType, ChartType, Exchange, IntervalId, MarketSegment, SourceId, TimePrecision,
+    AssetType, ChartType, Exchange, IntervalId, MarketSegment, SourceId, TimePrecision, fmt_ts,
 };
 
 /// 最大标签数。
-pub const MAX_TABS: usize = 6;
+pub const MAX_TABS: usize = 99;
+/// 新标签的默认 TapeHub 数据通道。
+pub const DEFAULT_TAPEHUB_FEED: &str = "auto";
 
 fn days_in_month(year: i32, month: u32) -> u32 {
     let (next_year, next_month) = if month == 12 {
@@ -48,18 +50,18 @@ pub fn default_date_range_for_interval(
     (Some(date_months_before(today, months)), Some(today))
 }
 
-/// 待确认的本地数据文件（选择文件后进入 pending，确认后才替换图表数据）。
+/// 已选择的本地数据文件（选择成功后立即应用；清除时恢复初始面板并保留当前图表）。
 #[derive(Debug, Clone)]
 pub struct PendingCsv {
     pub filename: String,
     pub candles: Arc<Vec<crate::model::market::Candle>>,
     pub time_precision: TimePrecision,
-    /// 品种代码：通达信取标题行括号内；MT4 取文件名去掉尾部分钟数后缀。
+    /// 品种代码：通达信取标题行括号内；MT4 仅在与内容周期一致时去掉文件名后缀。
     pub code: String,
     /// 品种名称：仅通达信标题行提供。
     pub name: Option<String>,
-    /// 周期：MT4 从文件名后缀推断；无法识别时（含通达信——文件内无周期信息）
-    /// 为 [`IntervalId::Custom`] 占位（显示“未定义”）。
+    /// 周期：由文件前两行内容保守识别；无法确认或不支持时为
+    /// [`IntervalId::Custom`]（显示“未定义”）。
     pub interval: IntervalId,
 }
 
@@ -73,11 +75,13 @@ pub struct DraftConfig {
     /// 尚未选择交易所时为 None；外汇/加密选定资产后固定 GLOBAL。
     pub exchange: Option<Exchange>,
     pub provider: ProviderKind,
+    /// 当前标签请求使用的 TapeHub 数据通道。
+    pub feed: String,
     pub code: String,
     pub interval: Option<IntervalId>,
-    /// 日期范围开始（UTC+8 日期，含端点；None 表示不限）。
+    /// 日期范围开始（UTC+8 日期，含端点；TapeHub 确认前必填）。
     pub date_from: Option<chrono::NaiveDate>,
-    /// 日期范围结束（UTC+8 日期，含端点；None 表示不限）。
+    /// 日期范围结束（UTC+8 日期，含端点；TapeHub 确认前必填）。
     pub date_to: Option<chrono::NaiveDate>,
     pub pending_csv: Option<PendingCsv>,
 }
@@ -98,6 +102,7 @@ impl DraftConfig {
             segment: None,
             exchange: None,
             provider: ProviderKind::TapeHub,
+            feed: DEFAULT_TAPEHUB_FEED.to_owned(),
             code: String::new(),
             interval: None,
             date_from: None,
@@ -110,6 +115,7 @@ impl DraftConfig {
         self.code = crate::model::market::sanitize_code_input(raw);
     }
 
+    /// 选择周期并恢复默认日期；再次选择当前周期也会重置自定义日期。
     pub fn select_interval(&mut self, interval: IntervalId) {
         self.interval = Some(interval);
         let (from, to) =
@@ -123,9 +129,6 @@ impl DraftConfig {
             return;
         }
         self.asset_type = Some(asset);
-        self.interval = None;
-        self.date_from = None;
-        self.date_to = None;
         self.segment = None;
         self.exchange = match asset {
             AssetType::Forex | AssetType::Crypto => Some(Exchange::Global),
@@ -133,8 +136,20 @@ impl DraftConfig {
         };
     }
 
-    pub fn market_selection_error(&self) -> Option<&'static str> {
-        let error = match self.asset_type {
+    pub fn confirmation_error(&self) -> Option<&'static str> {
+        if self.code.trim().is_empty() {
+            return Some("请输入品种代码");
+        }
+        if self.interval.is_none() {
+            return Some("请选择时间周期");
+        }
+        if self.date_from.is_none() {
+            return Some("请选择开始日期");
+        }
+        if self.date_to.is_none() {
+            return Some("请选择结束日期");
+        }
+        match self.asset_type {
             None => Some("请选择资产类型"),
             Some(AssetType::Stock | AssetType::Commodity) => {
                 if self.segment.is_none() {
@@ -152,14 +167,7 @@ impl DraftConfig {
                     None
                 }
             }
-        };
-        if error.is_some() {
-            return error;
         }
-        if self.interval.is_none() {
-            return Some("请选择时间周期");
-        }
-        None
     }
 }
 
@@ -181,7 +189,11 @@ pub struct AppliedChart {
     pub date_from: Option<chrono::NaiveDate>,
     pub date_to: Option<chrono::NaiveDate>,
     pub precision: u32,
+    /// 数据代次：每次成功替换 OHLCV 数据时分配新值，用于缓存和视图身份。
+    pub data_id: u64,
     pub data: Arc<Vec<crate::model::market::Candle>>,
+    /// 所有数据行均有成交量；空数据按完整处理，由点数列算法单独报告空态。
+    pub volume_complete: bool,
     pub time_precision: TimePrecision,
     pub csv_file: Option<String>,
     pub loaded_at: i64,
@@ -262,7 +274,7 @@ impl AppliedChart {
     }
 }
 
-/// K 线图视图参数（固定柱宽、全量渲染，水平滚动浏览）。
+/// K 线图视图参数（固定柱宽、可见切片渲染，水平滚动浏览）。
 /// 成交量副图恒为显示；十字光标默认关闭，可用工具栏「十字」按钮开启。
 #[derive(Debug, Clone)]
 pub struct CandleView {
@@ -287,7 +299,7 @@ impl Default for CandleView {
 }
 
 /// 选区 / 测量的参数身份快照（格值位级, 转向值, 数据身份），不符即整体失效。
-pub type PfSelParams = (u64, u32, Option<(usize, usize)>);
+pub type PfSelParams = (u64, u32, Option<u64>);
 
 /// 点数图 / 量数图状态与参数。
 #[derive(Debug, Clone)]
@@ -298,8 +310,10 @@ pub struct PfState {
     pub reversal: u32,
     pub scroll: Vec2,
     pub scroll_to_latest: bool,
-    pub data_id: Option<(usize, usize)>,
+    pub data_id: Option<u64>,
     pub view_key: Option<PfKey>,
+    /// 最近一次确定性计算失败；同键不重复进入点数列状态机。
+    pub failed_calculation: Option<(PfKey, String)>,
     /// 框选格矩形（左键拖拽标记，测量输入；右键菜单触发投射）。
     pub selection: Option<crate::charts::point_figure::PfSelection>,
     /// 框选首尾格（拖拽起点 / 终点格，列, level）：判定首尾标记类型一致性。
@@ -323,6 +337,7 @@ impl Default for PfState {
             scroll_to_latest: true,
             data_id: None,
             view_key: None,
+            failed_calculation: None,
             selection: None,
             selection_ends: None,
             selection_anchor: None,
@@ -334,9 +349,8 @@ impl Default for PfState {
 
 impl PfState {
     pub fn sync_view_key(&mut self, key: PfKey) {
-        let data_id = (key.ptr, key.len);
-        if self.data_id != Some(data_id) {
-            self.data_id = Some(data_id);
+        if self.data_id != Some(key.data_id) {
+            self.data_id = Some(key.data_id);
             self.scroll_to_latest = true;
         }
         if self.view_key.as_ref() != Some(&key) {
@@ -348,7 +362,7 @@ impl PfState {
     /// 解析箱格值输入：留空或 0 表示自动；非法输入记录错误信息。
     pub fn update_box_from_input(&mut self) {
         let text = self.box_input.trim();
-        if text.is_empty() || text == "0" || text == "0.0" {
+        if text.is_empty() {
             self.box_value = 0.0;
             self.box_error = None;
             return;
@@ -356,6 +370,11 @@ impl PfState {
         match text.parse::<f64>() {
             Ok(v) if v.is_finite() && v > 0.0 => {
                 self.box_value = v;
+                self.box_error = None;
+            }
+            // 浮点字面量模式按数值相等匹配，-0 同样归入自动。
+            Ok(0.0) => {
+                self.box_value = 0.0;
                 self.box_error = None;
             }
             Ok(v) => {
@@ -378,6 +397,7 @@ pub struct Tab {
     pub pf: PfState,
     pub market_request: Option<u64>,
     pub instrument_request: Option<u64>,
+    pub csv_request: Option<u64>,
 }
 
 impl Tab {
@@ -390,18 +410,25 @@ impl Tab {
             pf: PfState::default(),
             market_request: None,
             instrument_request: None,
+            csv_request: None,
         }
     }
 
     pub fn reset_draft(&mut self) {
+        let chart_type = self
+            .applied
+            .as_ref()
+            .map_or(self.draft.chart_type, |applied| applied.chart_type);
         self.draft = DraftConfig::new();
+        self.draft.chart_type = chart_type;
         self.instrument_request = None;
+        self.csv_request = None;
     }
 
     pub fn title(&self) -> String {
         match &self.applied {
             Some(applied) => format!("{} / {}", applied.display_code, applied.interval.label()),
-            None => "新标签".to_owned(),
+            None => "新标签页".to_owned(),
         }
     }
 
@@ -410,11 +437,10 @@ impl Tab {
     }
 }
 
-/// 点数图缓存键：数据身份（指针 + 长度）+ 箱格 + 反转 + 精度。
+/// 点数图缓存键：数据代次 + 箱格 + 反转 + 精度。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PfKey {
-    pub ptr: usize,
-    pub len: usize,
+    pub data_id: u64,
     pub box_bits: u64,
     pub reversal: u32,
     pub precision: u32,
@@ -437,7 +463,7 @@ pub enum ToastKind {
     Info,
 }
 
-/// 从 CSV 数据推断价格精度（小数位数，最多 6）。
+/// 从 K 线数据推断价格精度（小数位数，最多 6）。
 pub fn infer_precision(candles: &[crate::model::market::Candle]) -> u32 {
     fn decimals_of(v: f64) -> u32 {
         if !v.is_finite() {
@@ -446,8 +472,10 @@ pub fn infer_precision(candles: &[crate::model::market::Candle]) -> u32 {
         let mut scaled = v;
         let mut p = 0u32;
         while p < 8 {
-            if (scaled - scaled.round()).abs() < 1e-6 {
-                return p;
+            let rounded = scaled.round();
+            let tolerance = 8.0 * f64::EPSILON * scaled.abs().max(1.0);
+            if (scaled == 0.0 || rounded != 0.0) && (scaled - rounded).abs() <= tolerance {
+                return p.min(6);
             }
             scaled *= 10.0;
             p += 1;
@@ -465,7 +493,7 @@ pub fn infer_precision(candles: &[crate::model::market::Candle]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::market::{AssetType, Candle, ChartType, SourceId, ASSET_TYPES};
+    use crate::model::market::{ASSET_TYPES, AssetType, Candle, ChartType, SourceId};
     use std::sync::Arc;
 
     #[test]
@@ -488,6 +516,23 @@ mod tests {
                 (Some(expected), Some(today))
             );
         }
+    }
+
+    #[test]
+    fn reselecting_current_interval_intentionally_resets_dates() {
+        let mut draft = DraftConfig::new();
+        draft.select_interval(IntervalId::D1);
+        draft.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1);
+        draft.date_to = chrono::NaiveDate::from_ymd_opt(2026, 1, 2);
+
+        let before = crate::model::market::today_utc8();
+        draft.select_interval(IntervalId::D1);
+        let after = crate::model::market::today_utc8();
+        let actual = (draft.date_from, draft.date_to);
+        assert!(
+            actual == default_date_range_for_interval(IntervalId::D1, before)
+                || actual == default_date_range_for_interval(IntervalId::D1, after)
+        );
     }
 
     #[test]
@@ -524,7 +569,9 @@ mod tests {
             date_from: chrono::NaiveDate::from_ymd_opt(2025, 11, 24),
             date_to: chrono::NaiveDate::from_ymd_opt(2026, 11, 24),
             precision: 2,
+            data_id: 1,
             data: sample_candles(),
+            volume_complete: true,
             time_precision: TimePrecision::DateTime,
             csv_file: None,
             loaded_at: 0,
@@ -542,21 +589,24 @@ mod tests {
     }
 
     #[test]
-    fn asset_changes_preserve_code_and_only_reset_lower_levels() {
+    fn asset_changes_preserve_code_interval_and_dates() {
         let mut draft = DraftConfig::new();
         draft.set_code("au");
         draft.select_asset(AssetType::Commodity);
         assert_eq!(draft.code, "AU");
         draft.segment = Some(MarketSegment::CnMain);
         draft.exchange = Some(Exchange::Shfe);
+        draft.select_interval(IntervalId::D1);
+        draft.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1);
+        draft.date_to = chrono::NaiveDate::from_ymd_opt(2026, 1, 2);
 
         draft.select_asset(AssetType::Stock);
         assert_eq!(draft.code, "AU");
         assert_eq!(draft.segment, None);
         assert_eq!(draft.exchange, None);
-        assert_eq!(draft.interval, None);
-        assert_eq!(draft.date_from, None);
-        assert_eq!(draft.date_to, None);
+        assert_eq!(draft.interval, Some(IntervalId::D1));
+        assert_eq!(draft.date_from, chrono::NaiveDate::from_ymd_opt(2026, 1, 1));
+        assert_eq!(draft.date_to, chrono::NaiveDate::from_ymd_opt(2026, 1, 2));
 
         draft.segment = Some(MarketSegment::CnStock);
         draft.exchange = Some(Exchange::Sse);
@@ -567,44 +617,55 @@ mod tests {
     }
 
     #[test]
-    fn market_selection_starts_empty_and_requires_each_futures_level() {
+    fn confirmation_validation_follows_field_order() {
         let mut draft = DraftConfig::new();
-        assert_eq!(draft.asset_type, None);
-        assert_eq!(draft.segment, None);
-        assert_eq!(draft.exchange, None);
-        assert_eq!(draft.interval, None);
-        assert_eq!(draft.date_from, None);
-        assert_eq!(draft.date_to, None);
-        assert_eq!(draft.market_selection_error(), Some("请选择资产类型"));
+        assert_eq!(draft.confirmation_error(), Some("请输入品种代码"));
+
+        draft.set_code("600519");
+        assert_eq!(draft.confirmation_error(), Some("请选择时间周期"));
+        draft.interval = Some(IntervalId::D1);
+        assert_eq!(draft.confirmation_error(), Some("请选择开始日期"));
+        draft.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1);
+        assert_eq!(draft.confirmation_error(), Some("请选择结束日期"));
+        draft.date_to = chrono::NaiveDate::from_ymd_opt(2026, 1, 2);
+        assert_eq!(draft.confirmation_error(), Some("请选择资产类型"));
 
         draft.asset_type = Some(AssetType::Commodity);
-        assert_eq!(draft.market_selection_error(), Some("请选择市场分段"));
+        assert_eq!(draft.confirmation_error(), Some("请选择市场分段"));
         draft.segment = Some(MarketSegment::CnMain);
-        assert_eq!(draft.market_selection_error(), Some("请选择交易所"));
+        assert_eq!(draft.confirmation_error(), Some("请选择交易所"));
         draft.exchange = Some(Exchange::Shfe);
-        assert_eq!(draft.market_selection_error(), Some("请选择时间周期"));
+        assert_eq!(draft.confirmation_error(), None);
+    }
+
+    #[test]
+    fn blank_code_is_incomplete_even_when_other_fields_are_set() {
+        let mut draft = DraftConfig::new();
+        draft.asset_type = Some(AssetType::Stock);
+        draft.segment = Some(MarketSegment::CnStock);
+        draft.exchange = Some(Exchange::Sse);
         draft.select_interval(IntervalId::D1);
-        assert_eq!(draft.market_selection_error(), None);
+        draft.code = "   ".to_owned();
+        assert_eq!(draft.confirmation_error(), Some("请输入品种代码"));
     }
 
     #[test]
     fn forex_and_crypto_only_require_global_exchange() {
         for asset in [AssetType::Forex, AssetType::Crypto] {
             let mut draft = DraftConfig::new();
-            draft.asset_type = Some(asset);
-            assert_eq!(draft.market_selection_error(), Some("请选择交易所"));
-            draft.exchange = Some(Exchange::Global);
-            assert_eq!(draft.market_selection_error(), Some("请选择时间周期"));
+            draft.set_code("TEST");
             draft.select_interval(IntervalId::D1);
-            assert_eq!(draft.market_selection_error(), None);
+            draft.asset_type = Some(asset);
+            assert_eq!(draft.confirmation_error(), Some("请选择交易所"));
+            draft.exchange = Some(Exchange::Global);
+            assert_eq!(draft.confirmation_error(), None);
         }
     }
 
     #[test]
     fn pf_view_key_reanchors_latest_for_box_and_reversal_changes() {
         let key = PfKey {
-            ptr: 1,
-            len: 100,
+            data_id: 1,
             box_bits: 1.0f64.to_bits(),
             reversal: 1,
             precision: 2,
@@ -632,6 +693,11 @@ mod tests {
             state.sync_view_key(changed);
             assert!(state.scroll_to_latest);
         }
+    }
+
+    #[test]
+    fn blank_tab_title_is_new_tab_page() {
+        assert_eq!(stock_tab().title(), "新标签页");
     }
 
     #[test]
@@ -690,9 +756,11 @@ mod tests {
         let mut chart = applied(ChartType::Candlestick);
         chart.interval = IntervalId::Custom;
         chart.time_precision = TimePrecision::DateTime;
-        assert!(chart
-            .status_label()
-            .ends_with("2024-06-03 08:00 ~ 2024-06-03 08:00"));
+        assert!(
+            chart
+                .status_label()
+                .ends_with("2024-06-03 08:00 ~ 2024-06-03 08:00")
+        );
 
         chart.time_precision = TimePrecision::Date;
         assert!(chart.status_label().ends_with("2024-06-03 ~ 2024-06-03"));
@@ -714,9 +782,11 @@ mod tests {
         data.push(last);
         chart.data = Arc::new(data);
 
-        assert!(chart
-            .status_label()
-            .ends_with("数据 2 行 | 2024-06-03 09:30 ~ 2024-06-04 15:05"));
+        assert!(
+            chart
+                .status_label()
+                .ends_with("数据 2 行 | 2024-06-03 09:30 ~ 2024-06-04 15:05")
+        );
     }
 
     #[test]
@@ -767,8 +837,13 @@ mod tests {
 
         tab.reset_draft();
 
-        assert_eq!(tab.draft.chart_type, ChartType::VolumeNumber);
+        assert_eq!(tab.draft.chart_type, ChartType::Candlestick);
+        assert_eq!(
+            tab.draft.chart_type,
+            tab.applied.as_ref().unwrap().chart_type
+        );
         assert_eq!(tab.draft.provider, ProviderKind::TapeHub);
+        assert_eq!(tab.draft.feed, DEFAULT_TAPEHUB_FEED);
         assert!(tab.draft.code.is_empty());
         assert_eq!(tab.draft.asset_type, None);
         assert_eq!(tab.draft.segment, None);
@@ -791,14 +866,18 @@ mod tests {
         assert!((pf.box_value - 0.42).abs() < 1e-12);
         assert!(pf.box_error.is_none());
 
-        pf.box_input = " 0 ".to_owned();
-        pf.update_box_from_input();
-        assert_eq!(pf.box_value, 0.0, "0 表示自动");
-        assert!(pf.box_error.is_none());
-
         pf.box_input = "abc".to_owned();
         pf.update_box_from_input();
         assert!(pf.box_error.is_some());
+
+        // 解析为 0 的各种写法均表示自动：清掉上一步的错误并复位格值，
+        // 输入 0.5 的中途（"0" → "0." → "0.5"）不会短暂报错。
+        for text in [" 0 ", "0.", "0.00", "00", "-0"] {
+            pf.box_input = text.to_owned();
+            pf.update_box_from_input();
+            assert_eq!(pf.box_value, 0.0, "{text:?} 表示自动");
+            assert!(pf.box_error.is_none(), "{text:?} 不应报错");
+        }
 
         pf.box_input = "-1".to_owned();
         pf.update_box_from_input();
@@ -835,6 +914,50 @@ mod tests {
             volume: Some(1.0),
         }];
         assert_eq!(infer_precision(&integer), 0);
+
+        let seven = vec![Candle {
+            time: 0,
+            open: 1.2345678,
+            high: 1.2345679,
+            low: 1.2345677,
+            close: 1.2345678,
+            volume: Some(1.0),
+        }];
+        assert_eq!(infer_precision(&seven), 6, "精度封顶 6 位");
+        let six = vec![Candle {
+            time: 0,
+            open: 1.234567,
+            high: 1.234568,
+            low: 1.234566,
+            close: 1.234567,
+            volume: Some(1.0),
+        }];
+        assert_eq!(infer_precision(&six), 6, "6 位小数不受封顶影响");
+
+        for value in [1.0e-7, 1.2e-6, 8.0e-6] {
+            let tiny = vec![Candle {
+                time: 0,
+                open: value,
+                high: value,
+                low: value,
+                close: value,
+                volume: Some(1.0),
+            }];
+            let precision = infer_precision(&tiny);
+            assert_eq!(precision, 6, "微小非零价格 {value}");
+            let formatted = crate::model::market::fmt_price(value, precision);
+            assert_ne!(formatted.parse::<f64>().unwrap(), 0.0, "{formatted}");
+        }
+
+        let large = vec![Candle {
+            time: 0,
+            open: 1_000_000_000.01,
+            high: 1_000_000_000.01,
+            low: 1_000_000_000.01,
+            close: 1_000_000_000.01,
+            volume: Some(1.0),
+        }];
+        assert_eq!(infer_precision(&large), 2, "大价格仍保留实际两位小数");
     }
 
     #[test]

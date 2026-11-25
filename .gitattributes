@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# 样本需保留原始字节与行尾，避免不同平台的自动换行转换。
+samples/** -text

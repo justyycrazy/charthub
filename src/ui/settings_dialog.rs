@@ -4,13 +4,15 @@
 //! 关闭后焦点返回设置按钮。
 
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense,
+    Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, pos2, vec2,
 };
 
 use crate::app::ChartHubApp;
-use crate::model::settings::DEFAULT_TAPEHUB_URL;
+use crate::model::settings::{
+    DEFAULT_TAPEHUB_URL, MAX_TAPEHUB_TIMEOUT_SECONDS, MIN_TAPEHUB_TIMEOUT_SECONDS,
+};
 use crate::theme::palette as pal;
-use crate::ui::widgets::{icon_button, Icon};
+use crate::ui::widgets::{Icon, icon_button, section_header};
 
 pub fn show(app: &mut ChartHubApp, ctx: &egui::Context) {
     // egui 0.37：Context::screen_rect 更名为 viewport_rect。
@@ -162,8 +164,9 @@ fn settings_body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         });
         note(
             ui,
-            "「测试」向该地址的 /health 发起连通性检查；失焦或点击测试时保存",
+            "「测试」向该地址的 /health 发起连通性检查；失焦、点击测试或关闭设置时保存",
         );
+        ui.add_space(12.0);
         setting_row(ui, "X-Api-Key", |ui| {
             let validating = app.tapehub_api_test.is_some();
             let can_validate = !validating && !app.tapehub_api_key_draft.is_empty();
@@ -189,8 +192,9 @@ fn settings_body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         });
         note(
             ui,
-            "非空时除 /health 外均携带；「验证」请求 /v1/capabilities，失焦保存",
+            "非空时除 /health 外均携带；「验证」请求 /v1/capabilities，失焦或关闭设置时保存",
         );
+        ui.add_space(12.0);
         setting_row(ui, "定时轮询", |ui| {
             let response = ui.add(
                 egui::DragValue::new(&mut app.settings.tapehub_health_poll_seconds)
@@ -198,24 +202,34 @@ fn settings_body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     .speed(1.0)
                     .suffix(" 秒"),
             );
-            if response.changed() {
-                app.on_settings_changed();
-            }
+            persist_numeric_setting(app, &response);
         });
         note(ui, "地址非空时后台轮询 /health；0 秒表示禁止轮询");
+        ui.add_space(12.0);
         setting_row(ui, "数据查询超时", |ui| {
             let response = ui.add(
                 egui::DragValue::new(&mut app.settings.tapehub_timeout_seconds)
-                    .range(0..=60)
+                    .range(MIN_TAPEHUB_TIMEOUT_SECONDS..=MAX_TAPEHUB_TIMEOUT_SECONDS)
                     .speed(1.0)
                     .suffix(" 秒"),
             );
-            if response.changed() {
-                app.on_settings_changed();
-            }
+            persist_numeric_setting(app, &response);
         });
-        note(ui, "仅影响图表确认请求；0 秒表示不限制超时");
+        note(ui, "仅影响图表确认请求；每页请求超时为 1～60 秒");
     });
+}
+
+fn persist_numeric_setting(app: &mut ChartHubApp, response: &egui::Response) {
+    if response.changed() {
+        if response.dragged() {
+            app.on_settings_preview();
+        } else {
+            app.on_settings_changed();
+        }
+    }
+    if response.drag_stopped() {
+        app.on_settings_changed();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,30 +244,38 @@ fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R)
         .corner_radius(CornerRadius::same(3))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(title.to_owned())
-                    .size(10.5)
-                    .color(pal::FAINT)
-                    .strong(),
-            );
-            ui.add_space(4.0);
+            section_header(ui, title);
             add(ui);
         });
+}
+
+const SETTING_INDENT: f32 = 12.0;
+const NOTE_INDENT: f32 = 24.0;
+
+/// 仅缩进内容左侧，不改变右边界。
+fn indented<R>(ui: &mut egui::Ui, amount: f32, add: impl FnOnce(&mut egui::Ui) -> R) {
+    let mut max_rect = ui.available_rect_before_wrap();
+    max_rect.min.x += amount;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(max_rect), add);
 }
 
 /// 设置行：标签居左、控件居右，同一水平线。
 fn setting_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) {
-    ui.horizontal(|ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(RichText::new(label.to_owned()).size(12.5).color(pal::TEXT));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            add(ui);
+    indented(ui, SETTING_INDENT, |ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(label.to_owned()).size(12.5).color(pal::TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                add(ui);
+            });
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(2.0);
 }
 
 /// 弱化说明小字。
 fn note(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text.to_owned()).size(10.0).color(pal::FAINT));
+    indented(ui, NOTE_INDENT, |ui| {
+        ui.label(RichText::new(text.to_owned()).size(10.0).color(pal::FAINT));
+    });
 }
