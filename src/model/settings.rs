@@ -135,30 +135,58 @@ pub fn load(path: Option<&Path>) -> Loaded<Settings> {
     }
 }
 
-/// 保存设置（原子写入：先写临时文件再替换）；`backup` 的含义见 `write_config_file`。
+/// 写入配置文件时如何处理 `path` 上已有的文件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingFile {
+    /// 先把原文件改名为备份再写入：用于启动时没能加载的文件，避免覆盖用户内容。
+    Backup,
+    /// 直接覆盖。
+    Overwrite,
+}
+
+impl From<bool> for ExistingFile {
+    /// `true` 对应 `Loaded::backup_pending`：有待备份的原文件。
+    fn from(backup_pending: bool) -> Self {
+        if backup_pending {
+            Self::Backup
+        } else {
+            Self::Overwrite
+        }
+    }
+}
+
+/// 保存设置（原子写入：先写临时文件再替换）；`existing` 的含义见 `write_config_file`。
 /// 返回本次生成的备份路径，没有备份时为 `None`。
 pub fn save(
     path: Option<&Path>,
     settings: &Settings,
-    backup: bool,
+    existing: ExistingFile,
 ) -> Result<Option<PathBuf>, String> {
     let Some(path) = path else {
         return Err("无法确定本地配置目录".to_owned());
     };
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    write_config_file(path, &text, backup)
+    write_config_file(path, &text, existing)
 }
 
 /// 写入配置文件：先写临时文件，需要时把原文件改名备份，最后把临时文件 rename 到位。
 ///
-/// `backup` 为真且 `path` 上已有文件时，先把原文件改名为一个空闲的备份名
-/// （`X.<时间戳>.bak`，已有的备份不会被覆盖）。返回本次生成的备份路径，
-/// 没有备份时为 `None`。备份失败时原文件和目标文件都保持原样，由调用方下次重试；
-/// 最后一步失败时原文件已在备份路径，错误信息里会带上它。
-pub fn write_config_file(path: &Path, text: &str, backup: bool) -> Result<Option<PathBuf>, String> {
+/// `existing` 为 [`ExistingFile::Backup`] 且 `path` 上已有文件时，先把原文件改名为
+/// 一个空闲的备份名（`X.<时间戳>.bak`，已有的备份不会被覆盖）。返回本次生成的
+/// 备份路径，没有备份时为 `None`。备份失败时原文件和目标文件都保持原样，由调用方
+/// 下次重试；最后一步失败时原文件已在备份路径，错误信息里会带上它。
+pub fn write_config_file(
+    path: &Path,
+    text: &str,
+    existing: ExistingFile,
+) -> Result<Option<PathBuf>, String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    let backup_path = if backup { backup_existing(path)? } else { None };
+    let backup_path = if existing == ExistingFile::Backup {
+        backup_existing(path)?
+    } else {
+        None
+    };
     std::fs::rename(&tmp, path).map_err(|e| match &backup_path {
         Some(backup) => format!("写入新文件失败（{e}）；原文件已备份到 {}", backup.display()),
         None => e.to_string(),
@@ -335,7 +363,7 @@ mod tests {
             tapehub_timeout_seconds: 30,
             ..Settings::default()
         };
-        let result = save(Some(&path), &settings, false);
+        let result = save(Some(&path), &settings, ExistingFile::Overwrite);
         let restored = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<Settings>(&text).ok());
@@ -438,7 +466,7 @@ mod tests {
             tapehub_timeout_seconds: 30,
             ..Settings::default()
         };
-        let first_backup = save(Some(&path), &settings, loaded.backup_pending)
+        let first_backup = save(Some(&path), &settings, loaded.backup_pending.into())
             .unwrap()
             .expect("待备份时第一次保存应生成备份");
         assert_eq!(first_backup, single_backup(&directory, "settings.json"));
@@ -455,7 +483,7 @@ mod tests {
             tapehub_timeout_seconds: 45,
             ..Settings::default()
         };
-        let backup = save(Some(&path), &again, false).unwrap();
+        let backup = save(Some(&path), &again, ExistingFile::Overwrite).unwrap();
         assert!(backup.is_none(), "第二次保存不再生成备份");
         assert_eq!(
             std::fs::read(&first_backup).unwrap(),
@@ -479,11 +507,11 @@ mod tests {
         let settings = Settings::default();
 
         // 标记仍待备份但原文件已不在（例如上次尝试已把原文件改名）：同样不再备份。
-        let backup = save(Some(&path), &settings, true).unwrap();
+        let backup = save(Some(&path), &settings, ExistingFile::Backup).unwrap();
         assert!(backup.is_none());
         assert_eq!(entry_names(&directory), vec!["settings.json"]);
 
-        let backup = save(Some(&path), &settings, loaded.backup_pending).unwrap();
+        let backup = save(Some(&path), &settings, loaded.backup_pending.into()).unwrap();
         assert!(backup.is_none(), "文件原本不存在，正常保存也不生成备份");
         assert_eq!(entry_names(&directory), vec!["settings.json"]);
 
@@ -524,7 +552,7 @@ mod tests {
 
         // 实际保存：新备份另有名字，已有两份备份的内容不变。
         std::fs::write(&path, CORRUPT_SETTINGS).unwrap();
-        let backup = save(Some(&path), &Settings::default(), true)
+        let backup = save(Some(&path), &Settings::default(), ExistingFile::Backup)
             .unwrap()
             .expect("原文件存在时应生成备份");
         assert_eq!(
@@ -569,7 +597,7 @@ mod tests {
         std::fs::write(&path, CORRUPT_SETTINGS).unwrap();
         let held = hold(&path, SHARE_READ);
 
-        let result = save(Some(&path), &Settings::default(), true);
+        let result = save(Some(&path), &Settings::default(), ExistingFile::Backup);
 
         let error = result.expect_err("原文件被占用时备份失败，保存应中止");
         assert!(error.contains("备份原文件失败"), "{error}");
@@ -585,7 +613,7 @@ mod tests {
         );
         drop(held);
 
-        let backup = save(Some(&path), &Settings::default(), true)
+        let backup = save(Some(&path), &Settings::default(), ExistingFile::Backup)
             .unwrap()
             .expect("占用解除后重试应完成备份");
         assert_eq!(backup, single_backup(&directory, "settings.json"));
@@ -606,7 +634,7 @@ mod tests {
         std::fs::write(&tmp, "").unwrap();
         let held = hold(&tmp, SHARE_READ_WRITE);
 
-        let error = save(Some(&path), &Settings::default(), true)
+        let error = save(Some(&path), &Settings::default(), ExistingFile::Backup)
             .expect_err("临时文件被占用时最后一步应失败");
 
         let backup = single_backup(&directory, "settings.json");

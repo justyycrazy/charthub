@@ -7,7 +7,7 @@ use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, vec2};
 use crate::app::ChartHubApp;
 use crate::model::favorite::FavoriteItem;
 use crate::theme::palette as pal;
-use crate::ui::widgets::{Icon, icon_button, section_divider, section_header};
+use crate::ui::widgets::{Enabled, Icon, icon_button, section_divider, section_header};
 
 pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     let collapsed = app.panel_collapsed;
@@ -27,8 +27,7 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui,
                         Icon::ChevronRight,
                         vec2(22.0, 22.0),
-                        false,
-                        true,
+                        Enabled::Yes,
                         "展开功能面板",
                     )
                     .clicked()
@@ -46,8 +45,7 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui,
                         Icon::ChevronLeft,
                         vec2(20.0, 20.0),
-                        false,
-                        true,
+                        Enabled::Yes,
                         "收起功能面板",
                     )
                     .clicked()
@@ -123,8 +121,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                                 ui,
                                 Icon::Trash,
                                 vec2(18.0, 20.0),
-                                false,
-                                true,
+                                Enabled::Yes,
                                 "删除收藏",
                             )
                             .clicked()

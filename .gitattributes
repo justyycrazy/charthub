@@ -1,5 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
 
-# 样本需保留原始字节与行尾，避免不同平台的自动换行转换。
+# 样本与冻结的测试数据需保留原始字节与行尾，避免不同平台的自动换行转换。
+# tests/fixtures 是 samples 中对应文件的字节级摘录，见 tests/fixtures/README.md。
 samples/** -text
+tests/fixtures/** -text

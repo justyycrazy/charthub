@@ -2,3 +2,6 @@
 Cargo.lock.bak
 *.log
 .zcode/
+# ohmyrust 的本地回执不入库；project.json 记录项目的 lint 决定与豁免理由，随仓库走。
+.ohmyrust/*
+!.ohmyrust/project.json

@@ -1,0 +1,45 @@
+{
+  "ci": "github",
+  "linker": null,
+  "lints": "beautiful-rust",
+  "updated_at": "2026-12-12T01:29:22Z",
+  "waivers": [
+    {
+      "added_at": "2026-12-12T02:06:42Z",
+      "file": "src/ui/widgets.rs",
+      "reason": "`impl From<bool> for Enabled` / `for Selected` 是标准库规定的 trait 签名，参数类型必须是 bool，无法改为枚举。它让 7 处 tool_button 调用点写成 `selected.into()`（selected 是比较表达式的结果），避免每处各写一个 if/else。实际的控件函数本身已改为枚举参数。",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-12T02:06:42Z",
+      "file": "src/model/settings.rs",
+      "reason": "`impl From<bool> for ExistingFile` 是标准库规定的 trait 签名，参数类型必须是 bool。它把 `Loaded::backup_pending` 这个加载状态映射为写入策略，save / write_config_file 本身已改为枚举参数。",
+      "rule": "RAW_BOOL_PARAM"
+    },
+    {
+      "added_at": "2026-12-12T02:34:18Z",
+      "file": "src/app/market.rs",
+      "reason": "逐条核对过：`url` / `api_key` / `request` / `query` / `egui_ctx` 的 clone 是为了把所有权移进 `thread::spawn` 的 'static 闭包，无法借用；其余是构造持有 String 的 `AppliedChart` 与 `BarsRequest`。K 线数据全程走 Arc，没有深拷贝。拆分前同样的 clone 分布在 1661 行的 app.rs 里未超密度阈值，拆分后集中在小文件里才被报出。",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-12T02:34:18Z",
+      "file": "src/app/settings.rs",
+      "reason": "逐条核对过：`url` / `api_key` / `egui_ctx` 的 clone 是为了把所有权移进 `thread::spawn` 的 'static 闭包，无法借用；`*_draft = self.settings.*.clone()` 是把设置值回显到两个独立的输入框草稿，二者必须各自拥有字符串。",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-12T02:34:18Z",
+      "file": "src/app.rs",
+      "reason": "逐条核对过：`egui_ctx.clone()` 与 `applied.data.clone()` 是 Arc 引用计数递增，不是深拷贝；`key.clone()` 是因为 PfKey 要同时存进缓存与 LRU 队列两处；两个设置值的 clone 是回显到独立的输入框草稿。",
+      "rule": "CLONE_DENSITY"
+    },
+    {
+      "added_at": "2026-12-12T02:34:18Z",
+      "file": "src/data/tapehub_http/types.rs",
+      "reason": "`BarsRequest::query` 把请求字段拼成 `Vec<(String, String)>` 交给 reqwest 的 `.query()`，目标必须拥有 String；`InstrumentCandidate::instrument_ref` 返回持有 String 的 `InstrumentRef`，原候选之后还要继续使用。文件只有 168 行，9 个必要的 clone 就超过了密度阈值。",
+      "rule": "CLONE_DENSITY"
+    }
+  ],
+  "workspace": false
+}

@@ -12,7 +12,7 @@ use crate::model::settings::{
     DEFAULT_TAPEHUB_URL, MAX_TAPEHUB_TIMEOUT_SECONDS, MIN_TAPEHUB_TIMEOUT_SECONDS,
 };
 use crate::theme::palette as pal;
-use crate::ui::widgets::{Icon, icon_button, section_header};
+use crate::ui::widgets::{Enabled, Icon, icon_button, section_header};
 
 pub fn show(app: &mut ChartHubApp, ctx: &egui::Context) {
     // egui 0.37：Context::screen_rect 更名为 viewport_rect。
@@ -91,8 +91,7 @@ pub fn show(app: &mut ChartHubApp, ctx: &egui::Context) {
                 &mut close_ui,
                 Icon::Close,
                 vec2(32.0, 30.0),
-                false,
-                true,
+                Enabled::Yes,
                 "关闭（Esc）",
             )
             .clicked()

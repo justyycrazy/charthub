@@ -12,8 +12,8 @@ use crate::app::ChartHubApp;
 use crate::model::market::{ASSET_TYPES, Exchange, IntervalId, MarketSegment};
 use crate::theme::palette as pal;
 use crate::ui::widgets::{
-    Icon, chip, icon_button, icon_button_at, paint_icon, popup_menu_entry, section_divider,
-    section_header, status_dot, status_dot_colored, tool_button,
+    Enabled, Icon, MenuEntry, chip, icon_button, icon_button_at, paint_icon, popup_menu_entry,
+    section_divider, section_header, status_dot_colored, tool_button,
 };
 
 pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
@@ -34,8 +34,7 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui,
                         Icon::ChevronRight,
                         vec2(22.0, 22.0),
-                        false,
-                        true,
+                        Enabled::Yes,
                         "展开功能面板",
                     )
                     .clicked()
@@ -58,8 +57,7 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui,
                         Icon::ChevronLeft,
                         vec2(20.0, 20.0),
-                        false,
-                        true,
+                        Enabled::Yes,
                         "收起功能面板",
                     )
                     .clicked()
@@ -124,8 +122,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 ui,
                 Icon::Search,
                 vec2(22.0, 22.0),
-                false,
-                query_enabled,
+                Enabled::from(query_enabled),
                 if resolving {
                     "正在查询 TapeHub 标准码"
                 } else {
@@ -196,7 +193,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     //      仅本地文件无法识别周期时以禁用形式出现）----
     section_header(ui, "时间周期");
     if csv_pending {
-        // 本地文件周期由导入时的前两行内容推断；无法识别时显示为禁用的
+        // 本地文件周期由导入时起始几根 K 线的相邻间隔推断；无法识别时显示为禁用的
         // 「未定义」标签，文件名后缀只参与 MT 品种代码剥离。
         let interval = app.tabs[app.active]
             .draft
@@ -217,21 +214,17 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     {
         let draft = &mut app.tabs[app.active].draft;
         let f0 = draft.date_from;
+        // 本地数据文件路径下日期由文件决定，只读展示。
+        let editing = Enabled::from(!csv_pending);
         calendar_row(
             ui,
             "ch_date_from",
             "开始日期",
             &mut draft.date_from,
-            !csv_pending,
+            editing,
         );
         ui.add_space(4.0);
-        calendar_row(
-            ui,
-            "ch_date_to",
-            "结束日期",
-            &mut draft.date_to,
-            !csv_pending,
-        );
+        calendar_row(ui, "ch_date_to", "结束日期", &mut draft.date_to, editing);
         // 保持开始 ≤ 结束：谁刚被改动，另一个就向它钳制。
         if let (Some(f), Some(t)) = (draft.date_from, draft.date_to)
             && f > t
@@ -257,7 +250,8 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
-                status_dot(ui, true, "可用", "");
+                // 本地文件始终可用：状态点恒为绿色。
+                status_dot_colored(ui, pal::DOWN, "可用");
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new("数据文件")
@@ -268,12 +262,17 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let busy = app.dialog.is_some();
                     // 箭头按钮：点击弹出导入格式菜单（无悬停提示）。
-                    let arrow =
-                        icon_button(ui, Icon::ChevronRight, vec2(20.0, 20.0), false, !busy, "");
+                    let arrow = icon_button(
+                        ui,
+                        Icon::ChevronRight,
+                        vec2(20.0, 20.0),
+                        Enabled::from(!busy),
+                        "",
+                    );
                     egui::Popup::menu(&arrow).show(|ui| {
                         ui.set_min_width(110.0);
                         for format in crate::app::ImportFormat::ALL {
-                            if popup_menu_entry(ui, format.label(), false).clicked() {
+                            if popup_menu_entry(ui, format.label(), MenuEntry::Normal).clicked() {
                                 app.start_csv_import(format);
                                 ui.close();
                             }
@@ -281,7 +280,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     });
                     let has_pending = app.tabs[app.active].draft.pending_csv.is_some();
                     if has_pending
-                        && icon_button(ui, Icon::Close, vec2(18.0, 20.0), false, true, "清除")
+                        && icon_button(ui, Icon::Close, vec2(18.0, 20.0), Enabled::Yes, "清除")
                             .clicked()
                     {
                         app.clear_pending_csv();
@@ -311,7 +310,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let arrow =
-                            icon_button(ui, Icon::ChevronRight, vec2(20.0, 20.0), false, true, "");
+                            icon_button(ui, Icon::ChevronRight, vec2(20.0, 20.0), Enabled::Yes, "");
                         egui::Popup::menu(&arrow).show(|ui| {
                             ui.set_min_width(110.0);
                             // auto 在分隔符之前，其余通道在下方。
@@ -320,7 +319,12 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                                     ui.separator();
                                 }
                                 let selected = app.tabs[app.active].draft.feed == *feed;
-                                if popup_menu_entry(ui, feed, selected).clicked() {
+                                let entry = if selected {
+                                    MenuEntry::Selected
+                                } else {
+                                    MenuEntry::Normal
+                                };
+                                if popup_menu_entry(ui, feed, entry).clicked() {
                                     app.tabs[app.active].draft.feed = (*feed).to_owned();
                                     ui.close();
                                 }
@@ -344,7 +348,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing.x = 2.0;
             for asset in ASSET_TYPES {
                 let selected = current_asset == Some(asset);
-                if tool_button(ui, asset.label(), selected, true, "").clicked() {
+                if tool_button(ui, asset.label(), selected.into(), "").clicked() {
                     app.select_data_asset(asset);
                 }
             }
@@ -356,7 +360,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for seg in *group {
                         let selected = app.tabs[app.active].draft.segment == Some(*seg);
-                        if tool_button(ui, seg.label(), selected, true, "").clicked() {
+                        if tool_button(ui, seg.label(), selected.into(), "").clicked() {
                             app.select_segment(*seg);
                         }
                     }
@@ -387,7 +391,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for ex in *group {
                     let selected = app.tabs[app.active].draft.exchange == Some(*ex);
-                    if tool_button(ui, ex.label(), selected, true, "").clicked() {
+                    if tool_button(ui, ex.label(), selected.into(), "").clicked() {
                         app.tabs[app.active].draft.exchange = Some(*ex);
                     }
                 }
@@ -441,7 +445,8 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     } else if let Some(message) = confirmation_error {
         resp.on_hover_text(message);
     } else if resp.clicked() {
-        let _ = app.apply_config(false);
+        // 失败原因已由 apply_config 以提示弹出。
+        let _ = app.apply_config();
     }
 }
 
@@ -451,7 +456,7 @@ fn interval_row(app: &mut ChartHubApp, ui: &mut egui::Ui, intervals: &[IntervalI
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for interval in intervals {
             let selected = app.tabs[app.active].draft.interval == Some(*interval);
-            if tool_button(ui, interval.label(), selected, true, "").clicked() {
+            if tool_button(ui, interval.label(), selected.into(), "").clicked() {
                 app.tabs[app.active].draft.select_interval(*interval);
             }
         }
@@ -463,15 +468,15 @@ fn interval_row(app: &mut ChartHubApp, ui: &mut egui::Ui, intervals: &[IntervalI
 // ---------------------------------------------------------------------------
 
 /// 日历选择框行：方框显示占位或当前日期，点击弹出月历；有值时右侧可清除。
-/// `enabled = false` 为禁用态（本地数据文件路径）：仍显示具体日期，
-/// 但不可清除、不可弹出月历选择。
+/// 禁用态（本地数据文件路径）：仍显示具体日期，但不可清除、不可弹出月历选择。
 fn calendar_row(
     ui: &mut egui::Ui,
     id_salt: &str,
     placeholder: &str,
     value: &mut Option<chrono::NaiveDate>,
-    enabled: bool,
+    enabled: Enabled,
 ) {
+    let enabled = enabled == Enabled::Yes;
     let id = ui.make_persistent_id(("ch_calendar", id_salt));
     let set = value.is_some();
     let text = match value {
@@ -583,8 +588,7 @@ fn calendar_popup(
         id.with("prev"),
         prev_rect,
         Icon::ChevronLeft,
-        false,
-        true,
+        Enabled::Yes,
         "上一个月",
     )
     .clicked()
@@ -615,8 +619,7 @@ fn calendar_popup(
         id.with("next"),
         next_rect,
         Icon::ChevronRight,
-        false,
-        true,
+        Enabled::Yes,
         "下一个月",
     )
     .clicked()

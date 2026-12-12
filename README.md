@@ -9,8 +9,9 @@
 ```bash
 cargo run          # 启动桌面应用
 cargo test         # 单元测试与样本解析
-cargo clippy --all-targets --all-features
+cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
+ohmyrust audit     # 静态审计（安装了 ohmyrust 时）
 cargo build --release
 ```
 
@@ -72,9 +73,9 @@ TapeHub 的 Crypto 标准目前只接受 `*/USD`，不接受 `BTCUSDT`。周期�
 
 左侧「数据文件」支持：
 
-- 通达信 TXT/XLS：GBK/GB18030、tab 分隔、前两行标题，附加指标列会被忽略；带时间的前两行按支持的分钟间隔识别，日期相差 1 天识别为日线，相差 7 天且均为星期五识别为周线，月份连续且均为各自最后一个工作日识别为月线。
-- MetaTrader CSV：`日期,时间,开,高,低,收,量`，先合并前两行的日期与时间并识别支持的分钟周期（可跨午夜）；未命中时按日期相差 1 天识别日线、相差 7 天且均为星期日识别周线、月份连续且均为当月 1 日识别月线。
-- 周期识别只取前两行；单行、条件不满足或不支持的周期（如 45 分钟）均显示「未定义」。文件名尾部分钟数只在与内容周期一致时用于剥离 MT 品种代码后缀，不再作为周期判断依据。
+- 通达信 TXT/XLS：GBK/GB18030、tab 分隔、前两行标题，附加指标列会被忽略；带时间的前两行按支持的分钟间隔识别。日期型数据看起始 6 根里任意一对相邻 K 线：相差 1 天识别为日线，相差 7 天且均为星期五识别为周线，月份连续且均为各自最后一个工作日识别为月线。
+- MetaTrader CSV：`日期,时间,开,高,低,收,量`，先合并前两行的日期与时间并识别支持的分钟周期（可跨午夜）；未命中时按前两行的日期识别：相差 1 天为日线、相差 7 天且均为星期日为周线、月份连续且均为当月 1 日为月线。
+- 分钟周期识别只取前两行；日期型周期（日、周、月）取起始 6 根里的任意一对相邻 K 线，所以日线从周五开始、周线紧邻休市（如国庆）也能识别。单行、条件不满足或不支持的周期（如 45 分钟）均显示「未定义」。文件名尾部分钟数只在与内容周期一致时用于剥离 MT 品种代码后缀，不再作为周期判断依据。
 - 单个导入文件限制为 64 MiB；所有本地格式都要求相邻时间戳严格递增，重复或乱序均明确拒绝。
 - 成交量列必填：通达信的「成交量」与 MT4 的 `volume` 都必须是合法数字，空白会按行号报错并中止导入，不会被当作未知成交量。
 
@@ -85,7 +86,12 @@ TapeHub 的 Crypto 标准目前只接受 `*/USD`，不接受 `BTCUSDT`。周期�
 ```text
 src/
   main.rs                eframe 入口与窗口配置
-  app.rs                 草稿→已应用、后台行情/CSV 任务、标签隔离、Toast
+  app.rs                 ChartHubApp 状态结构体、启动、标签页、点数列缓存、Toast
+  app/
+    market.rs            行情与品种请求：后台任务、8 槽位网络队列、结果回收
+    csv.rs               本地文件导入（对话框与解析在后台线程）
+    favorites.rs         收藏的切换、恢复与持久化
+    settings.rs          设置提交、TapeHub 连接探测与定时轮询
   state.rs               Tab / DraftConfig / AppliedChart / 图表视图状态
   theme.rs               调色板与 egui 样式
   model/
@@ -95,11 +101,31 @@ src/
   data/
     mod.rs               数据层入口
     test_candles.rs      仅测试编译的确定性 OHLCV 夹具
-    tapehub_http.rs      TapeHub capabilities/bars/resolve 客户端、认证与严格响应校验
+    tapehub_http.rs      TapeHub 客户端、分页、告警、请求映射
+    tapehub_http/
+      error.rs           错误分类、超时来源
+      types.rs           请求与响应的线格式
     csv_io.rs            本地文件导入与校验
-  charts/                K 线、点数列算法、自绘网格与滚动条
+  charts/
+    candle.rs            K 线图
+    grid_chart.rs        自绘网格、滚动条与图表共用类型
+    point_figure.rs      点数列算法、自动格值
+    point_figure/
+      measure.rs         框选测量
+      draw.rs            固定格子绘制
   ui/                    图表配置、收藏、设置、工作区与公共控件
+tests/
+  fixtures/              冻结的样本摘录：断言精确数值的测试只读这里
 ```
+
+单元测试与被测代码放在同一模块下的 `tests.rs` 或 `tests/` 目录里（`app/tests/`、`charts/point_figure/tests/` 等），每个文件保持在 800 行以内。
+
+## 开发护栏
+
+- `Cargo.toml` 的 `[lints]` 与 `clippy.toml` 禁止生产代码里的 `unwrap` / `expect` / `panic`、不带 `reason` 的 `#[allow]`，以及布尔函数参数；测试代码不受 panic 类规则限制。
+- `ohmyrust audit` 做零编译的静态审计；确属必要的例外记录在 `.ohmyrust/project.json` 的 `waivers` 里，每条带文件范围与理由。
+- `just check` 跑 fmt 与 clippy，`just test` 跑测试。
+- GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上执行同样的检查。
 
 ## 核心设计
 
@@ -139,4 +165,4 @@ src/
 
 ## 验证边界
 
-自动化测试全部使用本地构造响应、SDK 无关解析和仓库内样本，不访问真实上游、不读取 `.env`。真实 Provider 的权限、合约有效性和夜盘数据需要本机联调确认；系统字体覆盖与排版、首次字体枚举耗时、多标签拖动手感、文件对话框多显示器表现及高分屏 DPI 细节仍需在目标机器上人工检查。
+自动化测试全部使用本地构造响应、SDK 无关解析和仓库内样本，不访问真实上游、不读取 `.env`。断言精确数值的用例读的是 `tests/fixtures/` 里冻结的样本摘录，所以重新导出 `samples/` 不会弄坏它们；`samples/` 本身由「每个文件都能导入」的冒烟用例覆盖。真实 Provider 的权限、合约有效性和夜盘数据需要本机联调确认；系统字体覆盖与排版、首次字体枚举耗时、多标签拖动手感、文件对话框多显示器表现及高分屏 DPI 细节仍需在目标机器上人工检查。

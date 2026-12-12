@@ -219,18 +219,36 @@ pub fn paint_icon(p: &egui::Painter, center: egui::Pos2, icon: Icon, color: Colo
     }
 }
 
+/// 控件是否响应用户输入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enabled {
+    Yes,
+    No,
+}
+
+impl Enabled {
+    fn is_yes(self) -> bool {
+        self == Self::Yes
+    }
+}
+
+impl From<bool> for Enabled {
+    fn from(yes: bool) -> Self {
+        if yes { Self::Yes } else { Self::No }
+    }
+}
+
 /// 自绘图标按钮。
 pub fn icon_button(
     ui: &mut Ui,
     icon: Icon,
     size: Vec2,
-    active: bool,
-    enabled: bool,
+    enabled: Enabled,
     tooltip: &str,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    paint_icon_button_ui(ui, rect, &resp, icon, active, enabled);
-    attach_icon_tooltip(resp, enabled, tooltip)
+    paint_icon_button_ui(ui, rect, &resp, icon, enabled);
+    attach_hover_text(resp, enabled, tooltip)
 }
 
 /// 在调用方指定的矩形上绘制的图标按钮（视觉与 [`icon_button`] 一致），
@@ -240,42 +258,32 @@ pub fn icon_button_at(
     id: egui::Id,
     rect: Rect,
     icon: Icon,
-    active: bool,
-    enabled: bool,
+    enabled: Enabled,
     tooltip: &str,
 ) -> egui::Response {
     let resp = ui.interact(rect, id, Sense::click());
-    paint_icon_button_ui(ui, rect, &resp, icon, active, enabled);
-    attach_icon_tooltip(resp, enabled, tooltip)
+    paint_icon_button_ui(ui, rect, &resp, icon, enabled);
+    attach_hover_text(resp, enabled, tooltip)
 }
 
 /// 图标按钮的绘制与悬停反馈。
-fn paint_icon_button_ui(
-    ui: &Ui,
-    rect: Rect,
-    resp: &egui::Response,
-    icon: Icon,
-    active: bool,
-    enabled: bool,
-) {
+fn paint_icon_button_ui(ui: &Ui, rect: Rect, resp: &egui::Response, icon: Icon, enabled: Enabled) {
+    let enabled = enabled.is_yes();
     let color = if !enabled {
         pal::FAINT
-    } else if active {
-        pal::ACCENT
     } else if resp.hovered() {
         pal::TEXT
     } else {
         pal::SUB
     };
-    let bg = if active {
-        pal::ACCENT_BG
-    } else if resp.hovered() && enabled {
+    let bg = if resp.hovered() && enabled {
         pal::HOVER_BG
     } else {
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
-    if enabled && (resp.hovered() || active) {
+    // 悬停时描一圈边框。
+    if enabled && resp.hovered() {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(3),
@@ -287,25 +295,33 @@ fn paint_icon_button_ui(
     paint_icon(ui.painter(), rect.center(), icon, color);
 }
 
-/// 空 tooltip 不挂悬停，避免出现空白提示框。
-fn attach_icon_tooltip(resp: egui::Response, enabled: bool, tooltip: &str) -> egui::Response {
+/// 悬停提示：空文本不挂悬停，避免出现空白提示框；禁用态用禁用样式。
+fn attach_hover_text(resp: egui::Response, enabled: Enabled, tooltip: &str) -> egui::Response {
     if tooltip.is_empty() {
         resp
-    } else if enabled {
+    } else if enabled.is_yes() {
         resp.on_hover_text(tooltip)
     } else {
         resp.on_disabled_hover_text(tooltip)
     }
 }
 
-/// 工具栏文字按钮。
-pub fn tool_button(
-    ui: &mut Ui,
-    label: &str,
-    active: bool,
-    enabled: bool,
-    tooltip: &str,
-) -> egui::Response {
+/// 切换类按钮的当前状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selected {
+    Yes,
+    No,
+}
+
+impl From<bool> for Selected {
+    fn from(yes: bool) -> Self {
+        if yes { Self::Yes } else { Self::No }
+    }
+}
+
+/// 工具栏文字按钮：恒可用，`selected` 决定强调色与边框。
+pub fn tool_button(ui: &mut Ui, label: &str, selected: Selected, tooltip: &str) -> egui::Response {
+    let active = selected == Selected::Yes;
     let text_color = if active { pal::ACCENT } else { pal::TEXT };
     let button = egui::Button::new(RichText::new(label).size(11.5).color(text_color))
         .fill(if active {
@@ -319,26 +335,10 @@ pub fn tool_button(
         ))
         .min_size(vec2(0.0, 24.0))
         .corner_radius(CornerRadius::same(3));
-    let resp = ui.add_enabled(enabled, button);
-    // 空 tooltip 不挂悬停，避免出现空白提示框。
-    if tooltip.is_empty() {
-        resp
-    } else if enabled {
-        resp.on_hover_text(tooltip)
-    } else {
-        resp.on_disabled_hover_text(tooltip)
-    }
+    attach_hover_text(ui.add(button), Enabled::Yes, tooltip)
 }
 
-/// 状态点（绿 = 可用，红 = 不可用），带无障碍 tooltip。
-pub fn status_dot(ui: &mut Ui, ok: bool, ok_text: &str, bad_text: &str) -> egui::Response {
-    status_dot_colored(
-        ui,
-        if ok { pal::DOWN } else { pal::UP },
-        if ok { ok_text } else { bad_text },
-    )
-}
-
+/// 状态点，带无障碍 tooltip。
 pub fn status_dot_colored(ui: &mut Ui, color: Color32, text: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.0, color);
@@ -352,19 +352,28 @@ pub fn section_divider(ui: &mut Ui) {
     ui.add_space(6.0);
 }
 
-/// 弹出菜单条目：统一 110×24 透明按钮；选中项前带圆点并以强调色显示。
-/// 与 [`crate::ui::widgets::section_divider`] 配合的 `Popup::menu` 内容行。
-pub fn popup_menu_entry(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    popup_menu_entry_disabled(ui, label, selected, false)
+/// 弹出菜单条目的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuEntry {
+    /// 普通可点选项。
+    Normal,
+    /// 当前选中的项：前带圆点并以强调色显示。
+    Selected,
+    /// 不可用的项：变暗且不可点击。
+    Disabled,
 }
 
-/// 弹出菜单条目（可选置灰）：`disabled` 为真时条目变暗且不可点击。
-pub fn popup_menu_entry_disabled(
-    ui: &mut Ui,
-    label: &str,
-    selected: bool,
-    disabled: bool,
-) -> egui::Response {
+impl MenuEntry {
+    fn is_selected(self) -> bool {
+        self == Self::Selected
+    }
+}
+
+/// 弹出菜单条目：统一 110×24 透明按钮。
+/// 与 [`crate::ui::widgets::section_divider`] 配合的 `Popup::menu` 内容行。
+pub fn popup_menu_entry(ui: &mut Ui, label: &str, entry: MenuEntry) -> egui::Response {
+    let selected = entry.is_selected();
+    let disabled = entry == MenuEntry::Disabled;
     let color = if disabled {
         pal::FAINT
     } else if selected {

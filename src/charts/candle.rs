@@ -4,7 +4,8 @@
 use egui::{Align2, Color32, CornerRadius, FontId, PointerButton, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::charts::grid_chart::{
-    TooltipLine, clamp_label_x, dashed_hline, dashed_vline, draw_tooltip, nice_step,
+    Axis, Interaction, TooltipLine, clamp_label_x, dashed_hline, dashed_vline, draw_tooltip,
+    nice_step,
 };
 use crate::model::market::{Candle, IntervalId, TimePrecision, fmt_price, fmt_ts, fmt_volume};
 use crate::theme::palette as pal;
@@ -130,14 +131,14 @@ pub struct CandleFormat {
 }
 
 /// 绘制 K 线图（固定柱宽、可见切片渲染；滚轮 / 拖拽 / 方向键横向浏览，
-/// 价格轴随可见范围自适应）。
+/// 价格轴随可见范围自适应）。`interaction` 为 [`Interaction::Disabled`] 时只读。
 pub fn draw_candles(
     ui: &mut egui::Ui,
     rect: Rect,
     candles: &[Candle],
     view: &mut crate::state::CandleView,
     format: CandleFormat,
-    interactive: bool,
+    interaction: Interaction,
 ) {
     let CandleFormat {
         interval,
@@ -184,6 +185,7 @@ pub fn draw_candles(
     }
     let resp = ui.allocate_rect(body, Sense::click_and_drag());
     let mut scroll_x = view.scroll_x;
+    let interactive = interaction.is_enabled();
     if interactive {
         if resp.hovered() {
             // 纵向无滚动，滚轮的纵向增量同样用于横向平移。
@@ -387,7 +389,7 @@ pub fn draw_candles(
             view.scroll_x,
             max_x,
             content_w,
-            false,
+            Axis::Horizontal,
         );
     }
 
@@ -585,7 +587,7 @@ mod tests {
                         time_precision: TimePrecision::DateTime,
                         precision: 0,
                     },
-                    false,
+                    Interaction::Disabled,
                 );
             });
         });

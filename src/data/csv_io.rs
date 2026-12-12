@@ -5,7 +5,7 @@
 //!   日期 `YYYY/MM/DD` 或盘中 `YYYY/MM/DD-HH:MM`；数据行会在 6 个基础列后
 //!   附加数量不定的用户指标列（如 VOL.MAVOL/MACD），仅取前 6 列；
 //! - MT4/MT5 导出 CSV：无表头 `YYYY.MM.DD,HH:MM,开,高,低,收,量` 七列，
-//!   周期由前两行内容识别，品种代码按与内容一致的文件名周期后缀剥离。
+//!   周期由起始几根 K 线的相邻间隔识别，品种代码按与内容一致的文件名周期后缀剥离。
 //!
 //! 无时区的本地时间统一按 UTC+8 解释，保证跨平台显示一致。
 //! 单个导入文件限制为 64 MiB，所有格式的相邻时间戳必须严格递增。
@@ -58,6 +58,14 @@ impl ImportFormat {
             Self::Mt4Csv => "csv",
         }
     }
+
+    /// 该格式导出文件的文本编码。
+    fn encoding(self) -> TextEncoding {
+        match self {
+            Self::TdxTxt | Self::TdxXls => TextEncoding::Gb18030,
+            Self::Mt4Csv => TextEncoding::Utf8OrGb18030,
+        }
+    }
 }
 
 /// 按格式导入一个本地数据文件的完整结果。
@@ -70,8 +78,8 @@ pub struct ImportedData {
     pub code: String,
     /// 品种名称：仅通达信标题行提供。
     pub name: Option<String>,
-    /// 周期：由文件前两行内容保守识别；无法确认或不支持时为
-    /// [`IntervalId::Custom`]（显示“未定义”）。
+    /// 周期：由起始几根 K 线的相邻间隔识别（任一对满足条件即可）；
+    /// 无法确认或不支持时为 [`IntervalId::Custom`]（显示“未定义”）。
     pub interval: IntervalId,
 }
 
@@ -115,10 +123,19 @@ fn parse_num(field: Option<&str>, line: usize, name: &str) -> Result<f64, CsvErr
 // 通达信 / MT4 导入
 // ---------------------------------------------------------------------------
 
-/// 文本解码：`prefer_gb18030` 为真直接按 GB18030（GBK 官方超集）解码（通达信路径）；
-/// 否则先尝试严格 UTF-8，失败再回退 GB18030（MT4 路径，兼容经纪商本地化字符）。
-fn decode_text(bytes: &[u8], prefer_gb18030: bool) -> String {
-    if !prefer_gb18030 && let Ok(s) = std::str::from_utf8(bytes) {
+/// 文本解码策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextEncoding {
+    /// 通达信路径：直接按 GB18030（GBK 官方超集）解码。
+    Gb18030,
+    /// MT4 路径：先尝试严格 UTF-8，失败再回退 GB18030（兼容经纪商本地化字符）。
+    Utf8OrGb18030,
+}
+
+fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
+    if encoding == TextEncoding::Utf8OrGb18030
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
         return s.to_owned();
     }
     let (decoded, _, _) = encoding_rs::GB18030.decode(bytes);
@@ -155,7 +172,7 @@ pub fn load_import_file(path: &Path, format: ImportFormat) -> Result<ImportedDat
         .unwrap_or_else(|| "data".to_owned());
     match format {
         ImportFormat::TdxTxt | ImportFormat::TdxXls => {
-            let text = decode_text(&bytes, true);
+            let text = decode_text(&bytes, format.encoding());
             let (candles, meta, time_precision) = parse_tdx(&text)?;
             // 标题行缺括号代码时退回文件名主干（如「999999」）。
             let (name, code) = meta
@@ -171,7 +188,7 @@ pub fn load_import_file(path: &Path, format: ImportFormat) -> Result<ImportedDat
             })
         }
         ImportFormat::Mt4Csv => {
-            let text = decode_text(&bytes, false);
+            let text = decode_text(&bytes, format.encoding());
             let candles = parse_mt4(&text)?;
             let interval = infer_mt4_interval(&candles);
             let code = mt_code_from_stem(filename_stem(&filename), interval);
@@ -412,6 +429,27 @@ fn last_workday(year: i32, month: u32) -> Option<NaiveDate> {
     Some(date)
 }
 
+/// 通达信周线：相邻两根相差恰好一周，且都以周五收盘打标。
+fn is_tdx_week(first: NaiveDate, second: NaiveDate) -> bool {
+    (second - first).num_days() == 7
+        && first.weekday() == chrono::Weekday::Fri
+        && second.weekday() == chrono::Weekday::Fri
+}
+
+/// 通达信月线：相邻两个月，且都是各自月份的最后一个工作日。
+fn is_tdx_month(first: NaiveDate, second: NaiveDate) -> bool {
+    months_between(second, first) == 1
+        && last_workday(first.year(), first.month()) == Some(first)
+        && last_workday(second.year(), second.month()) == Some(second)
+}
+
+/// 周期识别考察的起始 K 线数。
+///
+/// 通达信导出的是最近 N 根，起点随时间移动。只看前两根时，日线从周五开始
+/// （隔一个周末）或周线起点紧邻休市（如国庆）都会落到「未定义」，所以
+/// 起始几根里只要有一对相邻 K 线满足条件就认定。
+const INTERVAL_PROBE_BARS: usize = 6;
+
 fn infer_tdx_interval(candles: &[Candle], precision: TimePrecision) -> IntervalId {
     let Some((first, second)) = candles.first().zip(candles.get(1)) else {
         return IntervalId::Custom;
@@ -419,24 +457,22 @@ fn infer_tdx_interval(candles: &[Candle], precision: TimePrecision) -> IntervalI
     if precision == TimePrecision::DateTime {
         return intraday_interval(first.time, second.time).unwrap_or(IntervalId::Custom);
     }
-    let Some((first_date, second_date)) = ts_date_utc8(first.time).zip(ts_date_utc8(second.time))
-    else {
-        return IntervalId::Custom;
+    let dates: Vec<NaiveDate> = candles
+        .iter()
+        .take(INTERVAL_PROBE_BARS)
+        .filter_map(|candle| ts_date_utc8(candle.time))
+        .collect();
+    // 规则按日、周、月依次尝试：起始几根里只要有一对相邻 K 线满足条件就认定。
+    let has_pair = |rule: fn(NaiveDate, NaiveDate) -> bool| {
+        dates.windows(2).any(|pair| rule(pair[0], pair[1]))
     };
-    let days = (second_date - first_date).num_days();
-    if days == 1 {
+    if has_pair(|first, second| (second - first).num_days() == 1) {
         return IntervalId::D1;
     }
-    if days == 7
-        && first_date.weekday() == chrono::Weekday::Fri
-        && second_date.weekday() == chrono::Weekday::Fri
-    {
+    if has_pair(is_tdx_week) {
         return IntervalId::W1;
     }
-    if months_between(second_date, first_date) == 1
-        && last_workday(first_date.year(), first_date.month()) == Some(first_date)
-        && last_workday(second_date.year(), second_date.month()) == Some(second_date)
-    {
+    if has_pair(is_tdx_month) {
         return IntervalId::MO1;
     }
     IntervalId::Custom
@@ -504,565 +540,4 @@ fn validate_candle(candle: Candle, line: usize) -> Result<(), CsvError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reachable_parsers_report_non_numeric_rows_with_line_numbers() {
-        let tdx = "TEST (TEST)\n时间\t开盘\t最高\t最低\t收盘\t成交量\n2026/01/01\t1\t2\t0.5\t1.5\t10\n2026/01/02\tabc\t2\t0.5\t1.5\t10\n";
-        assert!(matches!(
-            parse_tdx(tdx),
-            Err(CsvError::Row { line: 4, message }) if message.contains("开盘")
-        ));
-
-        let mt4 = "2026.01.01,00:00,1,2,0.5,1.5,10\n2026.01.02,00:00,abc,2,0.5,1.5,10\n";
-        assert!(matches!(
-            parse_mt4(mt4),
-            Err(CsvError::Row { line: 2, message }) if message.contains("open")
-        ));
-    }
-
-    #[test]
-    fn reachable_parsers_reject_invalid_numbers_ohlc_and_decreasing_time() {
-        let tdx_header = "TEST (TEST)\n时间\t开盘\t最高\t最低\t收盘\t成交量\n";
-        let tdx_cases = [
-            "2026/01/01\t10\t5\t11\t10.2\t10\n",
-            "2026/01/01\t1\t2\t0.5\t1.5\t-1\n",
-            "2026/01/01\tNaN\t2\t0.5\t1.5\t10\n",
-            "2026/01/02\t1\t2\t0.5\t1.5\t10\n2026/01/01\t1\t2\t0.5\t1.5\t10\n",
-        ];
-        for rows in tdx_cases {
-            assert!(
-                matches!(
-                    parse_tdx(&format!("{tdx_header}{rows}")),
-                    Err(CsvError::Row { .. })
-                ),
-                "通达信非法数据应被拒绝：{rows}"
-            );
-        }
-
-        let mt4_cases = [
-            "2026.01.01,00:00,10,5,11,10.2,10\n",
-            "2026.01.01,00:00,1,2,0.5,1.5,-1\n",
-            "2026.01.01,00:00,NaN,2,0.5,1.5,10\n",
-            "2026.01.02,00:00,1,2,0.5,1.5,10\n2026.01.01,00:00,1,2,0.5,1.5,10\n",
-        ];
-        for rows in mt4_cases {
-            assert!(
-                matches!(parse_mt4(rows), Err(CsvError::Row { .. })),
-                "MT4 非法数据应被拒绝：{rows}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_blank_tdx_volume_with_line_number() {
-        // 通达信导出必写成交量；空白不放行为未知成交量，而是带行号报错并中止导入。
-        // 行尾 tab 会被裁掉：空白成交量后面要跟着附加列，才是 6 列以上的行。
-        let header = "TEST (TEST)\n时间\t开盘\t最高\t最低\t收盘\t成交量\n";
-        for blank in ["", "  "] {
-            let rows = format!(
-                "2026/01/01\t1\t2\t0.5\t1.5\t10\n2026/01/02\t1\t2\t0.5\t1.5\t{blank}\tMACD\n"
-            );
-            let error = parse_tdx(&format!("{header}{rows}")).expect_err("空白成交量应被拒绝");
-            match error {
-                CsvError::Row { line, message } => {
-                    assert_eq!(line, 4, "blank={blank:?}");
-                    assert!(message.contains("成交量"), "blank={blank:?}：{message}");
-                }
-                other => panic!("意外的错误类型：{other:?}"),
-            }
-        }
-
-        // 空白成交量恰好是行尾最后一列：裁掉 tab 后只剩 5 列，同样带行号报错，只是归为列数不足。
-        let error = parse_tdx(&format!("{header}2026/01/01\t1\t2\t0.5\t1.5\t\n"))
-            .expect_err("只有 5 列的数据行应被拒绝");
-        assert!(matches!(error, CsvError::Row { line: 3, .. }));
-    }
-
-    #[test]
-    fn rejects_blank_mt4_volume_with_line_number() {
-        // MT4 的 volume 同样必填；空白单元格保留为第 7 列，按行号报错而不是当作未知成交量。
-        for blank in ["", " "] {
-            let rows =
-                format!("2026.01.01,00:00,1,2,0.5,1.5,10\n2026.01.02,00:00,1,2,0.5,1.5,{blank}\n");
-            let error = parse_mt4(&rows).expect_err("空白 volume 应被拒绝");
-            match error {
-                CsvError::Row { line, message } => {
-                    assert_eq!(line, 2, "blank={blank:?}");
-                    assert!(message.contains("volume"), "blank={blank:?}：{message}");
-                }
-                other => panic!("意外的错误类型：{other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn import_file_size_limit_accepts_boundary_and_rejects_overflow() {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("tmp");
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join(format!("csv_import_limit_{}.csv", std::process::id()));
-        std::fs::write(&path, b"123456789").unwrap();
-        let too_large = read_import_bytes(&path, 8);
-        std::fs::write(&path, b"12345678").unwrap();
-        let exact = read_import_bytes(&path, 8);
-        let _ = std::fs::remove_file(&path);
-
-        assert!(matches!(too_large, Err(CsvError::TooLarge { limit: 8 })));
-        assert_eq!(exact.unwrap(), b"12345678");
-    }
-
-    #[test]
-    fn too_large_display_uses_mib_for_whole_mib_limits() {
-        let text = CsvError::TooLarge {
-            limit: MAX_IMPORT_FILE_BYTES,
-        }
-        .to_string();
-        assert!(text.contains("64 MiB"), "整数 MiB 应按 MiB 表述：{text}");
-
-        let text = CsvError::TooLarge { limit: 8 }.to_string();
-        assert!(text.contains("8 字节"), "非整数 MiB 退回字节：{text}");
-        assert!(!text.contains("MiB"), "字节表述不应出现 MiB：{text}");
-    }
-
-    #[test]
-    fn rejects_duplicate_timestamps_for_reachable_import_formats() {
-        let tdx = "TEST (TEST)\n时间\t开盘\t最高\t最低\t收盘\t成交量\n2026/01/01\t1\t2\t0.5\t1.5\t10\n2026/01/01\t1\t2\t0.5\t1.5\t10\n";
-        assert!(parse_tdx(tdx).is_err());
-
-        let mt4 = "2026.01.01,00:00,1,2,0.5,1.5,10\n2026.01.01,00:00,1,2,0.5,1.5,10\n";
-        assert!(parse_mt4(mt4).is_err());
-    }
-
-    // ---- 通达信 / MT4 导入（直接读取 samples/ 真实导出文件）----
-
-    fn samples_path(rel: &str) -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("samples")
-            .join(rel)
-    }
-
-    /// 以 UTC+8 约定构造期望时间戳（与解析器约定一致）。
-    fn utc8(date: (i32, u32, u32), hms: (u32, u32, u32)) -> i64 {
-        NaiveDate::from_ymd_opt(date.0, date.1, date.2)
-            .unwrap()
-            .and_hms_opt(hms.0, hms.1, hms.2)
-            .unwrap()
-            .and_utc()
-            .timestamp()
-            - UTC8_OFFSET_SECONDS as i64
-    }
-
-    fn candle_at(time: i64) -> Candle {
-        Candle {
-            time,
-            open: 10.0,
-            high: 11.0,
-            low: 9.0,
-            close: 10.5,
-            volume: Some(1.0),
-        }
-    }
-
-    #[test]
-    fn imports_tdx_daily_sample() {
-        let data = load_import_file(&samples_path("999999/日/999999.txt"), ImportFormat::TdxTxt)
-            .expect("通达信日线应导入成功");
-        assert_eq!(data.code, "999999");
-        assert_eq!(data.name.as_deref(), Some("上证指数"));
-        assert_eq!(data.interval, IntervalId::D1);
-        assert_eq!(data.time_precision, TimePrecision::Date);
-        assert!(
-            data.candles.len() > 400,
-            "日线样本应有 400+ 根，实际 {}",
-            data.candles.len()
-        );
-        let first = data.candles[0];
-        assert_eq!(first.time, utc8((2025, 3, 3), (0, 0, 0)));
-        assert_eq!(first.open, 3328.40);
-        assert_eq!(first.high, 3349.02);
-        assert_eq!(first.low, 3304.59);
-        assert_eq!(first.close, 3316.93);
-        assert_eq!(first.volume, Some(502417856.0));
-    }
-
-    #[test]
-    fn imports_tdx_intraday_sample_with_time() {
-        let data = load_import_file(
-            &samples_path("999999/45分/999999.txt"),
-            ImportFormat::TdxTxt,
-        )
-        .expect("45分钟样本应导入成功");
-        assert_eq!(data.interval, IntervalId::Custom);
-        assert_eq!(data.time_precision, TimePrecision::DateTime);
-        assert_eq!(data.candles[0].time, utc8((2026, 8, 7), (10, 15, 0)));
-        assert_eq!(data.candles[0].close, 3907.99);
-    }
-
-    #[test]
-    fn imports_tdx_sixty_minutes_from_content() {
-        let data = load_import_file(
-            &samples_path("999999/60分/999999.txt"),
-            ImportFormat::TdxTxt,
-        )
-        .expect("60分钟样本应导入成功");
-        assert_eq!(data.interval, IntervalId::M60);
-        assert_eq!(data.time_precision, TimePrecision::DateTime);
-    }
-
-    #[test]
-    fn imports_tdx_xls_as_text() {
-        let txt = load_import_file(&samples_path("999999/日/999999.txt"), ImportFormat::TdxTxt)
-            .expect("txt 应导入成功");
-        let xls = load_import_file(&samples_path("999999/日/999999.xls"), ImportFormat::TdxXls)
-            .expect("xls 伪 Excel 应按文本导入成功");
-        assert_eq!(txt.candles, xls.candles);
-    }
-
-    #[test]
-    fn imports_tdx_sample_with_indicator_columns() {
-        // 通达信导出会附带用户指标列（VOL.MAVOL/MACD…，数量不定，且可能为空），
-        // 解析只取前 6 个基础列，列数校验放宽为 ≥ 6。
-        let data = load_import_file(&samples_path("159915/日/159915.txt"), ImportFormat::TdxTxt)
-            .expect("带指标列的日线样本应导入成功");
-        assert_eq!(data.code, "159915");
-        assert_eq!(data.name.as_deref(), Some("创业板ETF易方达"));
-        assert_eq!(data.interval, IntervalId::D1);
-        let first = data.candles[0];
-        assert_eq!(first.time, utc8((2025, 3, 4), (0, 0, 0)));
-        assert_eq!(first.open, 2.131);
-        assert_eq!(first.high, 2.151);
-        assert_eq!(first.low, 2.120);
-        assert_eq!(first.close, 2.149);
-        assert_eq!(first.volume, Some(1075561600.0));
-        let last = data.candles.last().unwrap();
-        assert_eq!(last.time, utc8((2026, 11, 23), (0, 0, 0)));
-        assert_eq!(last.close, 2.252);
-
-        // xls 为同一份数据的 GBK 编码版本，解析结果应与 txt 完全一致。
-        let xls = load_import_file(&samples_path("159915/日/159915.xls"), ImportFormat::TdxXls)
-            .expect("带指标列的 xls 样本应导入成功");
-        assert_eq!(xls.code, data.code);
-        assert_eq!(xls.name, data.name);
-        assert_eq!(xls.candles, data.candles);
-    }
-
-    #[test]
-    fn rejects_tdx_row_with_too_few_columns() {
-        let text = "上证指数 (999999)\r\r\n时间\t开盘\t最高\t最低\t收盘\t成交量\r\r\n 2025/03/03\t 10\t 11\t 9\t 10.5\r\n";
-        let err = parse_tdx(text).expect_err("少于 6 列的数据行应失败");
-        match err {
-            CsvError::Row { line, message } => {
-                assert_eq!(line, 3);
-                assert!(message.contains("至少"), "提示应包含「至少」：{message}");
-            }
-            other => panic!("意外的错误类型：{other:?}"),
-        }
-    }
-
-    #[test]
-    fn imports_tdx_weekly_and_monthly() {
-        let week = load_import_file(&samples_path("999999/周/999999.txt"), ImportFormat::TdxTxt)
-            .expect("周线样本应导入成功");
-        assert_eq!(week.interval, IntervalId::W1);
-        assert_eq!(week.candles[0].time, utc8((2018, 9, 7), (0, 0, 0)));
-        let month = load_import_file(&samples_path("999999/月/999999.txt"), ImportFormat::TdxTxt)
-            .expect("月线样本应导入成功");
-        assert_eq!(month.interval, IntervalId::MO1);
-        assert_eq!(month.candles[0].time, utc8((1991, 12, 31), (0, 0, 0)));
-        assert_eq!(month.candles[0].close, 292.75);
-    }
-
-    #[test]
-    fn parses_tdx_fixture_with_double_cr_and_trailing_tab() {
-        let text = "  上证指数 (600000)\r\r\n时间\t开盘\t最高\t最低\t收盘\t成交量\t\r\r\n 2025/03/03\t 10\t 11\t 9\t 10.5\t 100\t\r\n 2025/03/04\t 10.5\t 12\t 10\t 11\t 120\t\r\n";
-        let (candles, meta, time_precision) =
-            parse_tdx(text).expect("含 \\r\\r\\n 的样本应解析成功");
-        assert_eq!(meta, Some(("上证指数".to_owned(), "600000".to_owned())));
-        assert_eq!(time_precision, TimePrecision::Date);
-        assert_eq!(candles.len(), 2);
-        assert_eq!(candles[1].close, 11.0);
-    }
-
-    #[test]
-    fn imports_mt4_csv_with_interval_from_content() {
-        let daily = load_import_file(
-            &samples_path("XAUUSDm/XAUUSDm1440.csv"),
-            ImportFormat::Mt4Csv,
-        )
-        .expect("MT4 日线应导入成功");
-        assert_eq!(daily.code, "XAUUSDm");
-        assert_eq!(daily.interval, IntervalId::D1);
-        assert_eq!(daily.time_precision, TimePrecision::DateTime);
-        assert_eq!(daily.name, None);
-        assert_eq!(daily.candles[0].time, utc8((2022, 2, 13), (0, 0, 0)));
-        assert_eq!(daily.candles[0].open, 1855.608);
-        assert_eq!(daily.candles[0].volume, Some(4308.0));
-
-        let m5 = load_import_file(&samples_path("XAUUSDm/XAUUSDm5.csv"), ImportFormat::Mt4Csv)
-            .expect("MT4 5分钟应导入成功");
-        assert_eq!(m5.interval, IntervalId::M5);
-        let weekly = load_import_file(
-            &samples_path("XAUUSDm/XAUUSDm10080.csv"),
-            ImportFormat::Mt4Csv,
-        )
-        .expect("MT4 周线应导入成功");
-        assert_eq!(weekly.interval, IntervalId::W1);
-        let monthly = load_import_file(
-            &samples_path("XAUUSDm/XAUUSDm43200.csv"),
-            ImportFormat::Mt4Csv,
-        )
-        .expect("MT4 月线应导入成功");
-        assert_eq!(monthly.interval, IntervalId::MO1);
-    }
-
-    #[test]
-    fn imports_all_eur_usd_samples_using_content_intervals() {
-        let cases = [
-            (5, IntervalId::M5, "EURUSDm"),
-            (15, IntervalId::M15, "EURUSDm"),
-            (30, IntervalId::M30, "EURUSDm"),
-            (60, IntervalId::M60, "EURUSDm"),
-            (240, IntervalId::M240, "EURUSDm"),
-            (1440, IntervalId::D1, "EURUSDm"),
-            (10080, IntervalId::Custom, "EURUSDm10080"),
-            (43200, IntervalId::Custom, "EURUSDm43200"),
-        ];
-        for (suffix, interval, code) in cases {
-            let data = load_import_file(
-                &samples_path(&format!("EURUSDm/EURUSDm{suffix}.csv")),
-                ImportFormat::Mt4Csv,
-            )
-            .expect("EURUSDm 样本应可导入");
-            assert!(!data.candles.is_empty());
-            assert_eq!(data.interval, interval, "suffix={suffix}");
-            assert_eq!(data.code, code, "suffix={suffix}");
-        }
-    }
-
-    #[test]
-    fn eur_usd_small_auto_box_matches_precise_threshold_baseline() {
-        let data = load_import_file(&samples_path("EURUSDm/EURUSDm5.csv"), ImportFormat::Mt4Csv)
-            .expect("EURUSDm5 应可导入");
-        let result = crate::charts::point_figure::compute_point_figure(
-            &data.candles,
-            crate::charts::point_figure::PointFigureParams {
-                box_value: 0.0,
-                reversal: 1,
-            },
-            5,
-        )
-        .expect("外汇自动小格值应可计算");
-        assert_eq!(result.box_value, 0.000212);
-        assert_eq!(result.columns.len(), 515);
-        let cells: usize = result
-            .columns
-            .iter()
-            .map(|column| column.cell_dirs.len())
-            .sum();
-        assert_eq!(cells, 1768);
-        let highest = data
-            .candles
-            .iter()
-            .map(|candle| candle.high)
-            .fold(f64::NEG_INFINITY, f64::max);
-        assert!(
-            crate::charts::point_figure::level_price(result.max_level, result.box_value) <= highest
-        );
-    }
-
-    #[test]
-    fn eur_usd_m15_exact_grid_touches_match_decimal_baseline() {
-        let data = load_import_file(&samples_path("EURUSDm/EURUSDm15.csv"), ImportFormat::Mt4Csv)
-            .expect("EURUSDm15 应可导入");
-        let result = crate::charts::point_figure::compute_point_figure(
-            &data.candles,
-            crate::charts::point_figure::PointFigureParams {
-                box_value: 0.0,
-                reversal: 1,
-            },
-            5,
-        )
-        .expect("外汇自动小格值应可计算");
-        assert_eq!(result.box_value, 0.00055);
-        assert_eq!(result.columns.len(), 297);
-        let cells: usize = result
-            .columns
-            .iter()
-            .map(|column| column.cell_dirs.len())
-            .sum();
-        assert_eq!(cells, 1019);
-    }
-
-    #[test]
-    fn mt_code_suffix_requires_content_match() {
-        assert_eq!(mt_code_from_stem("XAUUSDm5", IntervalId::M5), "XAUUSDm");
-        assert_eq!(mt_code_from_stem("XAUUSDm5", IntervalId::D1), "XAUUSDm5");
-        assert_eq!(
-            mt_code_from_stem("XAUUSDm45", IntervalId::Custom),
-            "XAUUSDm45"
-        );
-        assert_eq!(mt_code_from_stem("BTCUSDT", IntervalId::Custom), "BTCUSDT");
-
-        // 固有歧义：品种代码自带的尾数恰等于内容周期时同样被剥离，仅凭文件名无法区分。
-        assert_eq!(mt_code_from_stem("US30", IntervalId::M30), "US");
-        assert_eq!(mt_code_from_stem("US30", IntervalId::D1), "US30");
-    }
-
-    #[test]
-    fn mt4_intraday_interval_works_across_midnight() {
-        let candles =
-            parse_mt4("2026.01.01,23:55,10,11,9,10.5,1\n2026.01.02,00:00,10.5,11.5,10,11,2\n")
-                .expect("跨午夜分钟数据应可解析");
-        assert_eq!(infer_mt4_interval(&candles), IntervalId::M5);
-    }
-
-    #[test]
-    fn single_row_and_unmatched_rules_return_custom() {
-        let one = [candle_at(utc8((2024, 6, 7), (0, 0, 0)))];
-        assert_eq!(
-            infer_tdx_interval(&one, TimePrecision::Date),
-            IntervalId::Custom
-        );
-        assert_eq!(infer_mt4_interval(&one), IntervalId::Custom);
-
-        let weekend = [
-            candle_at(utc8((2024, 6, 7), (0, 0, 0))),
-            candle_at(utc8((2024, 6, 10), (0, 0, 0))),
-        ];
-        assert_eq!(
-            infer_tdx_interval(&weekend, TimePrecision::Date),
-            IntervalId::Custom
-        );
-
-        let not_month_end = [
-            candle_at(utc8((2024, 4, 30), (0, 0, 0))),
-            candle_at(utc8((2024, 5, 30), (0, 0, 0))),
-        ];
-        assert_eq!(
-            infer_tdx_interval(&not_month_end, TimePrecision::Date),
-            IntervalId::Custom
-        );
-    }
-
-    #[test]
-    fn renamed_files_use_content_intervals() {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("tmp")
-            .join(format!("interval_rename_{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let cases = [
-            ("999999/日/999999.txt", ImportFormat::TdxTxt, IntervalId::D1),
-            ("999999/周/999999.txt", ImportFormat::TdxTxt, IntervalId::W1),
-            (
-                "999999/月/999999.txt",
-                ImportFormat::TdxTxt,
-                IntervalId::MO1,
-            ),
-            (
-                "999999/45分/999999.txt",
-                ImportFormat::TdxTxt,
-                IntervalId::Custom,
-            ),
-            (
-                "999999/60分/999999.txt",
-                ImportFormat::TdxTxt,
-                IntervalId::M60,
-            ),
-            ("XAUUSDm/XAUUSDm5.csv", ImportFormat::Mt4Csv, IntervalId::M5),
-            (
-                "XAUUSDm/XAUUSDm1440.csv",
-                ImportFormat::Mt4Csv,
-                IntervalId::D1,
-            ),
-            (
-                "XAUUSDm/XAUUSDm10080.csv",
-                ImportFormat::Mt4Csv,
-                IntervalId::W1,
-            ),
-            (
-                "XAUUSDm/XAUUSDm43200.csv",
-                ImportFormat::Mt4Csv,
-                IntervalId::MO1,
-            ),
-        ];
-        for (index, (relative, format, expected)) in cases.into_iter().enumerate() {
-            let destination = directory.join(format!("archive-{index}.data"));
-            std::fs::copy(samples_path(relative), &destination).unwrap();
-            let imported = load_import_file(&destination, format).expect("改名文件应可导入");
-            assert_eq!(imported.interval, expected, "文件：{relative}");
-        }
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn from_minutes_maps_known_and_rejects_unknown() {
-        assert_eq!(IntervalId::from_minutes(15), Some(IntervalId::M15));
-        assert_eq!(IntervalId::from_minutes(240), Some(IntervalId::M240));
-        assert_eq!(IntervalId::from_minutes(1440), Some(IntervalId::D1));
-        assert_eq!(IntervalId::from_minutes(43200), Some(IntervalId::MO1));
-        assert_eq!(IntervalId::from_minutes(45), None);
-    }
-
-    #[test]
-    fn rejects_mt4_file_as_tdx() {
-        let err = load_import_file(&samples_path("XAUUSDm/XAUUSDm5.csv"), ImportFormat::TdxTxt)
-            .expect_err("喂错格式应失败");
-        assert!(matches!(err, CsvError::BadFormat(_)));
-    }
-
-    #[test]
-    fn mt4_utf8_bom_does_not_change_parsed_data() {
-        let plain = "2026.01.01,00:00,1,2,0.5,1.5,10\n2026.01.02,00:00,1.5,2.5,1,2,20\n";
-        let expected = parse_mt4(plain).expect("无 BOM 样本应解析");
-        let actual = parse_mt4(&format!("\u{feff}{plain}")).expect("带 BOM 样本应解析");
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn local_field_errors_and_delimiter_floods_are_bounded() {
-        let raw = "x".repeat(1024 * 1024);
-        let error = parse_mt4(&format!("2026.01.01,00:00,{raw},2,0.5,1.5,10\n"))
-            .expect_err("超长非数字字段应失败");
-        let text = error.to_string();
-        assert!(text.len() < 256, "错误长度：{}", text.len());
-        assert!(text.contains("已截断"));
-
-        let flooded = format!("x{}x", ",".repeat(1 << 20));
-        assert!(matches!(
-            parse_mt4(&flooded),
-            Err(CsvError::Row { line: 1, message }) if message.contains("超过 7 列")
-        ));
-    }
-
-    #[test]
-    fn tdx_extra_indicator_columns_remain_supported_with_bounded_split() {
-        let text = format!(
-            "TEST (TEST)\n时间\t开盘\t最高\t最低\t收盘\t成交量\n2026/01/01\t1\t2\t0.5\t1.5\t10{}",
-            "\t".repeat(1 << 20)
-        );
-        let (candles, _, _) = parse_tdx(&text).expect("附加指标列应被忽略");
-        assert_eq!(candles.len(), 1);
-    }
-
-    #[test]
-    fn rejects_empty_tdx_and_mt4() {
-        assert!(matches!(parse_tdx(""), Err(CsvError::Empty)));
-        assert!(matches!(parse_mt4("   \r\n"), Err(CsvError::Empty)));
-    }
-
-    #[test]
-    fn rejects_mt4_bad_row_with_line_number() {
-        let err = parse_mt4("2026.11.11,12:20,1,1,1\n").expect_err("列数不足应失败");
-        match err {
-            CsvError::Row { line, message } => {
-                assert_eq!(line, 1);
-                assert!(message.contains("7 列"));
-            }
-            other => panic!("意外的错误类型：{other:?}"),
-        }
-    }
-}
+mod tests;

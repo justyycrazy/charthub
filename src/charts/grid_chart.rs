@@ -6,6 +6,26 @@ use egui::{Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Sense, Shape,
 /// 转发自 [`crate::theme::stroke`]。
 pub use crate::theme::stroke;
 
+/// 图表是否响应鼠标与键盘。设置窗口打开时，背后的图表只读。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interaction {
+    Enabled,
+    Disabled,
+}
+
+impl Interaction {
+    pub fn is_enabled(self) -> bool {
+        self == Self::Enabled
+    }
+}
+
+/// 滚动条的轴向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    Horizontal,
+    Vertical,
+}
+
 /// 计算坐标轴的“好看”步长（1 / 2 / 2.5 / 5 × 10^n）。
 pub fn nice_step(range: f64, target_lines: usize) -> f64 {
     if !range.is_finite() || range <= 0.0 || target_lines == 0 {
@@ -131,7 +151,7 @@ pub const SCROLLBAR_HIT: f32 = 10.0;
 /// 自绘可交互滚动条：拖动 thumb / 点击轨道跳转（点击即将 thumb 中心对准指针，
 /// 拖动连续映射），返回该轴新的滚动偏移。
 ///
-/// `track` 为热区矩形（`vertical` 决定轴向）；`content_len` 为该轴内容总长。
+/// `track` 为热区矩形（`axis` 决定轴向）；`content_len` 为该轴内容总长。
 /// 热区需在画布交互（`allocate_rect`）之后注册——egui 后注册者在上，重叠带
 /// 由滚动条优先接管，画布拖拽不会从滚动条带误触发。
 pub fn draw_scrollbar(
@@ -141,8 +161,9 @@ pub fn draw_scrollbar(
     scroll: f32,
     max_scroll: f32,
     content_len: f32,
-    vertical: bool,
+    axis: Axis,
 ) -> f32 {
+    let vertical = axis == Axis::Vertical;
     let track_len = if vertical {
         track.height()
     } else {

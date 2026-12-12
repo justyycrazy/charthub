@@ -7,11 +7,12 @@ use egui::{
 };
 
 use crate::app::ChartHubApp;
+use crate::charts::grid_chart::Interaction;
 use crate::charts::point_figure::REVERSAL_CHOICES;
 use crate::model::market::{ChartType, SourceId, fmt_price, fmt_ts};
 use crate::state::MAX_TABS;
 use crate::theme::palette as pal;
-use crate::ui::widgets::{Icon, icon_button, paint_icon, tool_button};
+use crate::ui::widgets::{Enabled, Icon, icon_button, paint_icon, tool_button};
 
 pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     tab_bar(app, ui);
@@ -69,8 +70,7 @@ fn tab_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     ui,
                     Icon::Plus,
                     vec2(TAB_CONTROL_WIDTH, 24.0),
-                    false,
-                    can_new,
+                    Enabled::from(can_new),
                     "打开新的标签页",
                 )
                 .clicked()
@@ -184,8 +184,7 @@ fn tab_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui,
                         Icon::ChevronLeft,
                         vec2(TAB_CONTROL_WIDTH, 24.0),
-                        false,
-                        can_left,
+                        Enabled::from(can_left),
                         "向左滚动标签",
                     )
                     .clicked()
@@ -198,8 +197,7 @@ fn tab_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui,
                         Icon::ChevronRight,
                         vec2(TAB_CONTROL_WIDTH, 24.0),
-                        false,
-                        can_right,
+                        Enabled::from(can_right),
                         "向右滚动标签",
                     )
                     .clicked()
@@ -276,8 +274,7 @@ fn summary_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                             ui,
                             star_icon,
                             vec2(28.0, 36.0),
-                            false,
-                            snap.star_enabled,
+                            Enabled::from(snap.star_enabled),
                             if !snap.star_enabled {
                                 "收藏夹仅支持 TapeHub 数据源"
                             } else if snap.starred {
@@ -348,7 +345,7 @@ fn mode_row(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         for chart in crate::model::market::CHART_TYPES {
                             let selected = draft_chart == chart;
-                            if tool_button(ui, chart.label(), selected, true, "").clicked() {
+                            if tool_button(ui, chart.label(), selected.into(), "").clicked() {
                                 switch_to = Some(chart);
                             }
                         }
@@ -357,7 +354,7 @@ fn mode_row(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     // 十字光标：独属于 K 线图，仅在选择 K线图时显示。
                     if draft_chart == ChartType::Candlestick {
                         let crosshair = app.tabs[app.active].candle.crosshair;
-                        if tool_button(ui, "十字", crosshair, true, "十字光标").clicked() {
+                        if tool_button(ui, "十字", crosshair.into(), "十字光标").clicked() {
                             app.tabs[app.active].candle.crosshair = !crosshair;
                         }
                     }
@@ -365,16 +362,13 @@ fn mode_row(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     // 点数图 / 量数图：格值、转向值配置出现在切换控件之后。
                     if draft_chart != ChartType::Candlestick {
                         ui.separator();
-                        let box_error = app.tabs[app.active].pf.box_error.clone();
-                        ui.label(
-                            RichText::new("格值")
-                                .size(11.5)
-                                .color(if box_error.is_some() {
-                                    pal::UP
-                                } else {
-                                    pal::SUB
-                                }),
-                        );
+                        ui.label(RichText::new("格值").size(11.5).color(
+                            if app.tabs[app.active].pf.box_error.is_some() {
+                                pal::UP
+                            } else {
+                                pal::SUB
+                            },
+                        ));
                         // 输入框为空时提示自动算出的格值（来自缓存的点数列结果，
                         // 留空时 box_value = 0，结果里的格值即自动格值）。
                         let hint = if app.tabs[app.active].pf.box_value == 0.0 {
@@ -395,8 +389,8 @@ fn mode_row(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                                 .font(TextStyle::Monospace)
                                 .desired_width(64.0),
                         );
-                        let resp = match box_error {
-                            Some(err) => resp.on_hover_text(err),
+                        let resp = match app.tabs[app.active].pf.box_error.as_deref() {
+                            Some(error) => resp.on_hover_text(error),
                             None => resp.on_hover_text("留空则采用自动格值"),
                         };
                         if resp.changed() {
@@ -410,8 +404,7 @@ fn mode_row(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                                 if tool_button(
                                     ui,
                                     &rev.to_string(),
-                                    selected,
-                                    true,
+                                    selected.into(),
                                     format!("{rev} 格反转").as_str(),
                                 )
                                 .clicked()
@@ -435,45 +428,83 @@ fn mode_row(app: &mut ChartHubApp, ui: &mut egui::Ui) {
 // 绘图区
 // ---------------------------------------------------------------------------
 
+/// 空白绘图区的成因：正在等待行情，或当前标签还没有数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyReason {
+    Loading,
+    NoData,
+}
+
+/// 绘制当前图表所需的最小快照：几个 `Copy` 字段加上 K 线缓冲区的句柄，
+/// 避免为了绕开借用而整份克隆 `AppliedChart`。
+struct ChartFrame {
+    chart_type: ChartType,
+    precision: u32,
+    data: std::sync::Arc<Vec<crate::model::market::Candle>>,
+    format: crate::charts::candle::CandleFormat,
+}
+
+impl ChartFrame {
+    fn new(applied: &crate::state::AppliedChart) -> Self {
+        Self {
+            chart_type: applied.chart_type,
+            precision: applied.precision,
+            data: applied.data.clone(),
+            format: crate::charts::candle::CandleFormat {
+                interval: applied.interval,
+                time_precision: applied.time_precision,
+                precision: applied.precision,
+            },
+        }
+    }
+}
+
 fn central_chart(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     egui::CentralPanel::no_frame()
         .frame(egui::Frame::NONE.fill(pal::BG).inner_margin(Margin::ZERO))
         .show(ui, |ui| {
-            let interactive = !app.settings_open;
-            let Some(applied) = app.tabs[app.active].applied.clone() else {
-                draw_empty_state(ui, app.market_loading_current());
+            let interaction = if app.settings_open {
+                Interaction::Disabled
+            } else {
+                Interaction::Enabled
+            };
+            let Some(frame) = app.tabs[app.active].applied.as_ref().map(ChartFrame::new) else {
+                let loading = app.market_loading_current();
+                draw_empty_state(
+                    ui,
+                    if loading {
+                        EmptyReason::Loading
+                    } else {
+                        EmptyReason::NoData
+                    },
+                );
                 return;
             };
             let rect = ui.max_rect();
-            match applied.chart_type {
+            match frame.chart_type {
                 ChartType::Candlestick => {
-                    let candles = applied.data.clone();
                     crate::charts::candle::draw_candles(
                         ui,
                         rect,
-                        candles.as_ref(),
+                        frame.data.as_slice(),
                         &mut app.tabs[app.active].candle,
-                        crate::charts::candle::CandleFormat {
-                            interval: applied.interval,
-                            time_precision: applied.time_precision,
-                            precision: applied.precision,
-                        },
-                        interactive,
+                        frame.format,
+                        interaction,
                     );
                 }
                 ChartType::PointFigure | ChartType::VolumeNumber => {
                     // 按 Tab 隔离交互 id：框选 / 右键菜单的 egui 状态不跨标签串用。
                     let tab_id = app.tabs[app.active].id;
                     ui.push_id(tab_id, |ui| {
-                        let mode = crate::charts::point_figure::PfMode::from_chart_type(
-                            applied.chart_type,
-                        );
+                        let mode =
+                            crate::charts::point_figure::PfMode::from_chart_type(frame.chart_type);
                         let Some(result) = app.pf_result_for_active() else {
                             let painter = ui.painter_at(rect);
                             let message = app
                                 .last_pf_error
-                                .clone()
-                                .unwrap_or_else(|| "无法计算点数列".to_owned());
+                                .as_deref()
+                                .unwrap_or("无法计算点数列")
+                                .to_owned();
                             painter.text(
                                 rect.center(),
                                 Align2::CENTER_CENTER,
@@ -489,8 +520,8 @@ fn central_chart(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                             &result,
                             mode,
                             &mut app.tabs[app.active].pf,
-                            applied.precision,
-                            interactive,
+                            frame.precision,
+                            interaction,
                         );
                     });
                 }
@@ -498,24 +529,24 @@ fn central_chart(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         });
 }
 
-fn draw_empty_state(ui: &mut egui::Ui, loading: bool) {
+fn draw_empty_state(ui: &mut egui::Ui, reason: EmptyReason) {
     let rect = ui.max_rect();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, pal::BG);
     let center = pos2(rect.center().x, rect.center().y - 20.0);
     crate::ui::widgets::paint_icon(&painter, center, Icon::Chart, pal::BORDER2);
+    let message = match reason {
+        EmptyReason::Loading => "正在获取 TapeHub 数据",
+        EmptyReason::NoData => "未导入数据",
+    };
     painter.text(
         pos2(rect.center().x, rect.center().y + 18.0),
         egui::Align2::CENTER_CENTER,
-        if loading {
-            "正在获取 TapeHub 数据"
-        } else {
-            "未导入数据"
-        },
+        message,
         egui::FontId::proportional(13.5),
         pal::SUB,
     );
-    if loading {
+    if reason == EmptyReason::Loading {
         painter.text(
             pos2(rect.center().x, rect.center().y + 40.0),
             egui::Align2::CENTER_CENTER,
@@ -531,8 +562,8 @@ fn draw_empty_state(ui: &mut egui::Ui, loading: bool) {
 // ---------------------------------------------------------------------------
 
 fn status_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
-    let applied = app.tabs[app.active].applied.clone();
-    let (status_text, loaded_at) = match &applied {
+    // 状态栏不修改任何状态，直接借用当前标签，不克隆 AppliedChart。
+    let (status_text, loaded_at) = match app.tabs[app.active].applied.as_ref() {
         Some(applied) => (applied.status_label(), applied.loaded_at),
         None => ("未导入数据".to_owned(), 0),
     };

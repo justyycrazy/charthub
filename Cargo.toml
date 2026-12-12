@@ -43,3 +43,29 @@ codegen-units = 1
 opt-level = "z"
 panic = "abort"
 strip = "symbols"
+
+# Lint 规则（`ohmyrust init` 生成后调整）。测试代码的 panic 类规则豁免见 clippy.toml。
+# 暂未启用 clippy 的 cast_* 数值转换规则：渲染代码里有大量 `as` 转换，需要单独一轮清理。
+
+[lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+# Safety & explicitness
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "warn"
+allow_attributes_without_reason = "deny"
+redundant_clone = "warn"
+
+# No panics in production paths (tests exempted via clippy.toml)
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Readability, async safety & hygiene
+await_holding_lock = "deny"
+large_futures = "warn"
+fn_params_excessive_bools = "deny"
+dbg_macro = "deny"
+todo = "warn"
