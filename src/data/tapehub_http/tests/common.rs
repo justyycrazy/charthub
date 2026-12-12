@@ -1,10 +1,10 @@
 //! `tapehub_http` 测试共用的夹具：请求样例、响应页构造与本地 HTTP 服务。
 
 use super::super::*;
-use chrono::DateTime;
+use crate::model::timestamp::date_from_ymd;
 
-pub(super) fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+pub(super) fn date(y: i32, m: u32, d: u32) -> Date {
+    date_from_ymd(y, m, d).unwrap()
 }
 
 pub(super) fn candidate(
@@ -59,12 +59,12 @@ pub(super) fn partial_page(offset: usize, count: usize) -> String {
 
 pub(super) fn build_page(offset: usize, count: usize, completeness: PageCompleteness) -> String {
     let truncated = completeness == PageCompleteness::Truncated;
-    let base = DateTime::parse_from_rfc3339("2026-01-01T00:00:00+08:00").unwrap();
+    let base = OffsetDateTime::parse("2026-01-01T00:00:00+08:00", &Rfc3339).unwrap();
     let bars: Vec<serde_json::Value> = (0..count)
         .map(|index| {
-            let timestamp = base + chrono::Duration::minutes((offset + index) as i64 * 5);
+            let timestamp = base + time::SignedDuration::minutes((offset + index) as i64 * 5);
             serde_json::json!({
-                "timestamp": timestamp.to_rfc3339(),
+                "timestamp": timestamp.format(&Rfc3339).unwrap(),
                 "open": 10.0,
                 "high": 11.0,
                 "low": 9.0,

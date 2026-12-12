@@ -3,11 +3,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{Months, NaiveDate};
 use egui::Vec2;
+use time::{Date, Month};
 
 use crate::model::market::{
-    AssetType, ChartType, Exchange, IntervalId, MarketSegment, SourceId, TimePrecision, fmt_ts,
+    AssetType, ChartType, Exchange, IntervalId, MarketSegment, SourceId, TimePrecision,
+};
+use crate::model::timestamp::{
+    TsFormat, date_from_ymd, fmt_date, fmt_ts, month_number, today_utc8,
 };
 
 /// 最大标签数。
@@ -16,17 +19,33 @@ pub const MAX_TABS: usize = 99;
 pub const DEFAULT_TAPEHUB_FEED: &str = "auto";
 
 /// 从 `date` 往前推 `months` 个月，日对日；目标月份没有这一天时取该月最后一天。
-/// 超出 chrono 可表示的日期范围时钳制到最早日期（调用方传的是今天往前推
+/// 超出可表示的年份范围（±9999 年）时钳制到最早日期（调用方传的是今天往前推
 /// 1～240 个月，不会触及）。
-pub fn date_months_before(date: NaiveDate, months: u32) -> NaiveDate {
-    date.checked_sub_months(Months::new(months))
-        .unwrap_or(NaiveDate::MIN)
+pub fn date_months_before(date: Date, months: u32) -> Date {
+    let (year, month, day) = date.to_calendar_date();
+    // 以公元 0 年 1 月为原点把年月折成总月数，跨年的进位交给除法。
+    let total_months = i64::from(year) * 12 + i64::from(u8::from(month)) - 1 - i64::from(months);
+    let target_year = i32::try_from(total_months.div_euclid(12)).unwrap_or(i32::MIN);
+    let target_month = u8::try_from(total_months.rem_euclid(12) + 1)
+        .ok()
+        .and_then(|m| Month::try_from(m).ok());
+    // 先确认目标年月可表示，再取该月的最后一天作为日的上限。
+    let target = target_month.and_then(|month| {
+        Date::from_calendar_date(target_year, month, 1).ok()?;
+        let last_day = month.length(target_year);
+        date_from_ymd(
+            target_year,
+            month_number(month),
+            u32::from(day.min(last_day)),
+        )
+    });
+    target.unwrap_or(Date::MIN)
 }
 
 pub fn default_date_range_for_interval(
     interval: IntervalId,
-    today: chrono::NaiveDate,
-) -> (Option<chrono::NaiveDate>, Option<chrono::NaiveDate>) {
+    today: Date,
+) -> (Option<Date>, Option<Date>) {
     let months = match interval {
         IntervalId::M5 | IntervalId::M15 | IntervalId::M30 => 1,
         IntervalId::M60 | IntervalId::M120 | IntervalId::M240 => 3,
@@ -61,8 +80,8 @@ pub struct ConfirmedSelection {
     pub segment: Option<MarketSegment>,
     pub exchange: Exchange,
     pub interval: IntervalId,
-    pub date_from: NaiveDate,
-    pub date_to: NaiveDate,
+    pub date_from: Date,
+    pub date_to: Date,
 }
 
 /// 草稿配置（配置过程中可自由修改，不影响右侧已应用图表）。
@@ -80,9 +99,9 @@ pub struct DraftConfig {
     pub code: String,
     pub interval: Option<IntervalId>,
     /// 日期范围开始（UTC+8 日期，含端点；TapeHub 确认前必填）。
-    pub date_from: Option<NaiveDate>,
+    pub date_from: Option<Date>,
     /// 日期范围结束（UTC+8 日期，含端点；TapeHub 确认前必填）。
-    pub date_to: Option<NaiveDate>,
+    pub date_to: Option<Date>,
     pub pending_csv: Option<PendingCsv>,
 }
 
@@ -118,8 +137,7 @@ impl DraftConfig {
     /// 选择周期并恢复默认日期；再次选择当前周期也会重置自定义日期。
     pub fn select_interval(&mut self, interval: IntervalId) {
         self.interval = Some(interval);
-        let (from, to) =
-            default_date_range_for_interval(interval, crate::model::market::today_utc8());
+        let (from, to) = default_date_range_for_interval(interval, today_utc8());
         self.date_from = from;
         self.date_to = to;
     }
@@ -182,8 +200,8 @@ pub struct AppliedChart {
     pub exchange: Option<Exchange>,
     pub chart_type: ChartType,
     pub interval: IntervalId,
-    pub date_from: Option<chrono::NaiveDate>,
-    pub date_to: Option<chrono::NaiveDate>,
+    pub date_from: Option<Date>,
+    pub date_to: Option<Date>,
     pub precision: u32,
     /// 数据代次：每次成功替换 OHLCV 数据时分配新值，用于缓存和视图身份。
     pub data_id: u64,
@@ -208,12 +226,7 @@ impl AppliedChart {
     }
 
     pub fn period_label(&self) -> String {
-        let boundary = |date: Option<chrono::NaiveDate>| {
-            date.map_or_else(
-                || "不限".to_owned(),
-                |date| date.format("%Y-%m-%d").to_string(),
-            )
-        };
+        let boundary = |date: Option<Date>| date.map_or_else(|| "不限".to_owned(), fmt_date);
         format!(
             "{} | {} ~ {}",
             self.interval.label(),
@@ -225,18 +238,18 @@ impl AppliedChart {
     fn data_time_range_label(&self) -> Option<String> {
         let first = self.data.first()?;
         let last = self.data.last()?;
-        let pattern = match self.interval {
-            IntervalId::D1 | IntervalId::W1 | IntervalId::MO1 => "%Y-%m-%d",
+        let format = match self.interval {
+            IntervalId::D1 | IntervalId::W1 | IntervalId::MO1 => TsFormat::Date,
             IntervalId::Custom => match self.time_precision {
-                TimePrecision::Date => "%Y-%m-%d",
-                TimePrecision::DateTime => "%Y-%m-%d %H:%M",
+                TimePrecision::Date => TsFormat::Date,
+                TimePrecision::DateTime => TsFormat::Minute,
             },
-            _ => "%Y-%m-%d %H:%M",
+            _ => TsFormat::Minute,
         };
         Some(format!(
             "{} ~ {}",
-            fmt_ts(first.time, pattern),
-            fmt_ts(last.time, pattern)
+            fmt_ts(first.time, format),
+            fmt_ts(last.time, format)
         ))
     }
 

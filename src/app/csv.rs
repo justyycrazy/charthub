@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 use crate::app::ChartHubApp;
 use crate::app::market::{Feedback, send_back};
 use crate::data::csv_io::ImportFormat;
-use crate::model::market::ts_date_utc8;
+use crate::model::timestamp::ts_date_utc8;
 use crate::state::{PendingCsv, ProviderKind, ToastKind};
 
 pub struct CsvImportTask {

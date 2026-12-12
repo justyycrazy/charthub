@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::market::{fmt_ts, now_ts};
+use crate::model::timestamp::{TsFormat, fmt_ts, now_ts};
 
 /// 全局设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,7 +213,7 @@ fn backup_existing(path: &Path) -> Result<Option<PathBuf>, String> {
 /// 备份文件名里的时间戳：UTC+8 的 `YYYYMMDDHHmmss`（14 位数字），与应用其余时间的
 /// 显示时区一致；定宽，按文件名排序即按时间排序。
 fn backup_stamp(at: i64) -> String {
-    fmt_ts(at, "%Y%m%d%H%M%S")
+    fmt_ts(at, TsFormat::Compact)
 }
 
 /// 第一个不存在的备份路径：`X.<时间戳>.bak`；同一秒的备份已存在时追加序号

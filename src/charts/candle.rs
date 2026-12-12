@@ -7,7 +7,8 @@ use crate::charts::grid_chart::{
     Axis, Interaction, TooltipLine, clamp_label_x, dashed_hline, dashed_vline, draw_tooltip,
     nice_step,
 };
-use crate::model::market::{Candle, IntervalId, TimePrecision, fmt_price, fmt_ts, fmt_volume};
+use crate::model::market::{Candle, IntervalId, TimePrecision, fmt_price, fmt_volume};
+use crate::model::timestamp::{TsFormat, fmt_ts};
 use crate::theme::palette as pal;
 
 const AXIS_W: f32 = 64.0;
@@ -96,30 +97,30 @@ fn price_ticks(lo: f64, hi: f64) -> Vec<f64> {
 // 绘制
 // ---------------------------------------------------------------------------
 
-fn time_label_pattern(interval: IntervalId, precision: TimePrecision) -> &'static str {
+fn time_label_format(interval: IntervalId, precision: TimePrecision) -> TsFormat {
     match interval {
         IntervalId::M5
         | IntervalId::M15
         | IntervalId::M30
         | IntervalId::M60
         | IntervalId::M120
-        | IntervalId::M240 => "%m-%d %H:%M",
-        IntervalId::Custom if precision == TimePrecision::DateTime => "%m-%d %H:%M",
-        IntervalId::D1 | IntervalId::W1 | IntervalId::Custom => "%Y-%m-%d",
-        IntervalId::MO1 => "%Y-%m",
+        | IntervalId::M240 => TsFormat::MonthDayMinute,
+        IntervalId::Custom if precision == TimePrecision::DateTime => TsFormat::MonthDayMinute,
+        IntervalId::D1 | IntervalId::W1 | IntervalId::Custom => TsFormat::Date,
+        IntervalId::MO1 => TsFormat::YearMonth,
     }
 }
 
-fn tooltip_time_pattern(interval: IntervalId, precision: TimePrecision) -> &'static str {
+fn tooltip_time_format(interval: IntervalId, precision: TimePrecision) -> TsFormat {
     match interval {
         IntervalId::M5
         | IntervalId::M15
         | IntervalId::M30
         | IntervalId::M60
         | IntervalId::M120
-        | IntervalId::M240 => "%Y-%m-%d %H:%M",
-        IntervalId::Custom if precision == TimePrecision::DateTime => "%Y-%m-%d %H:%M",
-        _ => "%Y-%m-%d",
+        | IntervalId::M240 => TsFormat::Minute,
+        IntervalId::Custom if precision == TimePrecision::DateTime => TsFormat::Minute,
+        _ => TsFormat::Date,
     }
 }
 
@@ -307,11 +308,11 @@ pub fn draw_candles(
 
     // ---- 时间标签（最新一根优先，首尾兜底，按实际文字宽度去重防重叠）----
     {
-        let pattern = time_label_pattern(interval, time_precision);
+        let format = time_label_format(interval, time_precision);
         let k = ((count as f32 / 6.5).ceil() as usize).max(1);
         let mut drawn: Vec<f32> = Vec::new();
         let mut draw_time = |index: usize, painter: &egui::Painter| {
-            let text = fmt_ts(candles[index].time, pattern);
+            let text = fmt_ts(candles[index].time, format);
             let galley = painter.layout_no_wrap(text, FontId::monospace(10.0), pal::FAINT);
             let half_w = galley.size().x * 0.5;
             let desired = x_of(index);
@@ -416,7 +417,7 @@ pub fn draw_candles(
         // 轴标签
         let time_text = fmt_ts(
             candles[index].time,
-            time_label_pattern(interval, time_precision),
+            time_label_format(interval, time_precision),
         );
         let t_galley = painter_all.layout_no_wrap(time_text, FontId::monospace(10.0), pal::TEXT);
         let tag_w = t_galley.size().x + 10.0;
@@ -473,7 +474,7 @@ pub fn draw_candles(
         let accent = if up { pal::UP } else { pal::DOWN };
         let lines = vec![
             TooltipLine {
-                text: fmt_ts(c.time, tooltip_time_pattern(interval, time_precision)),
+                text: fmt_ts(c.time, tooltip_time_format(interval, time_precision)),
                 color: pal::TEXT,
             },
             TooltipLine {
@@ -540,20 +541,20 @@ mod tests {
     #[test]
     fn custom_interval_time_format_follows_source_precision() {
         assert_eq!(
-            time_label_pattern(IntervalId::Custom, TimePrecision::DateTime),
-            "%m-%d %H:%M"
+            time_label_format(IntervalId::Custom, TimePrecision::DateTime),
+            TsFormat::MonthDayMinute
         );
         assert_eq!(
-            tooltip_time_pattern(IntervalId::Custom, TimePrecision::DateTime),
-            "%Y-%m-%d %H:%M"
+            tooltip_time_format(IntervalId::Custom, TimePrecision::DateTime),
+            TsFormat::Minute
         );
         assert_eq!(
-            time_label_pattern(IntervalId::Custom, TimePrecision::Date),
-            "%Y-%m-%d"
+            time_label_format(IntervalId::Custom, TimePrecision::Date),
+            TsFormat::Date
         );
         assert_eq!(
-            tooltip_time_pattern(IntervalId::Custom, TimePrecision::Date),
-            "%Y-%m-%d"
+            tooltip_time_format(IntervalId::Custom, TimePrecision::Date),
+            TsFormat::Date
         );
     }
 

@@ -429,3 +429,66 @@ fn bars_timeout_message_uses_normalized_seconds() {
     assert!(out_of_range.contains("10 秒"), "{out_of_range}");
     assert!(out_of_range.contains("数据查询超时"), "{out_of_range}");
 }
+
+/// 子进程标记：存在时本测试只做「带代理环境变量发请求」这一半。
+const PROXY_CHILD_ENV: &str = "CHARTHUB_TEST_PROXY_CHILD";
+/// 本测试在测试二进制里的完整名字，父进程用它精确地重跑自己。
+const PROXY_CHILD_TEST: &str = "data::tapehub_http::tests::client::environment_proxies_are_ignored";
+/// reqwest 会读取的全部代理环境变量。
+const PROXY_ENV_VARS: [&str; 6] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+#[test]
+fn environment_proxies_are_ignored() {
+    // 改环境变量在 2024 edition 是 `unsafe`，而本项目不允许 `unsafe`：
+    // 改用子进程提供带代理变量的环境，子进程只跑本测试的后半段。
+    if std::env::var_os(PROXY_CHILD_ENV).is_some() {
+        request_reaches_server_despite_proxy_environment();
+        return;
+    }
+
+    // 「代理」只监听、不应答：请求若被送来这里，就会挂到超时。
+    let dummy_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    dummy_proxy.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", dummy_proxy.local_addr().unwrap());
+
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", PROXY_CHILD_TEST])
+        .env(PROXY_CHILD_ENV, "1");
+    for var in PROXY_ENV_VARS {
+        command.env(var, &proxy_url);
+    }
+    // NO_PROXY 会让回环地址绕过代理，从而掩盖回归：子进程里不能保留它。
+    command.env_remove("NO_PROXY");
+    command.env_remove("no_proxy");
+    let output = command.output().unwrap();
+
+    // libtest 把测试内的 panic 捕获后输出到 stdout，两路都要带上。
+    assert!(
+        output.status.success(),
+        "子进程测试失败：\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let contacted = match dummy_proxy.accept() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("检查哑代理失败：{error}"),
+    };
+    assert!(!contacted, "请求被送到了环境变量指定的代理");
+}
+
+fn request_reaches_server_despite_proxy_environment() {
+    let (url, requests, server) = serve(vec![(200, String::new())]);
+    let client = TapeHubHttpClient::new(url, "").unwrap();
+    client.ping().unwrap();
+    assert!(requests.recv().unwrap().starts_with("GET /health "));
+    server.join().unwrap();
+}

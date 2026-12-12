@@ -13,13 +13,36 @@
 use std::io::Read;
 use std::path::Path;
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use thiserror::Error;
+use time::Weekday;
+use time::format_description::StaticFormatDescription;
+use time::macros::format_description;
+use time::{Date, PlainDateTime, Time};
 
 use super::truncate_utf8_with_note;
-use crate::model::market::{Candle, IntervalId, TimePrecision, UTC8_OFFSET_SECONDS, ts_date_utc8};
+use crate::model::market::{Candle, IntervalId, TimePrecision};
+use crate::model::timestamp::{UTC8_OFFSET_SECONDS, date_from_ymd, month_number, ts_date_utc8};
 
 const MAX_IMPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 通达信日期 `YYYY/MM/DD`；年、月、日不强制补零，1 位也接受。
+const TDX_DATE: StaticFormatDescription =
+    format_description!("[year padding:none]/[month padding:none]/[day padding:none]");
+/// 通达信盘中时间：`YYYY/MM/DD-HH:MM` 或 `YYYY/MM/DD HH:MM`。
+const TDX_TIME_DASH: StaticFormatDescription = format_description!(
+    "[year padding:none]/[month padding:none]/[day padding:none]-[hour padding:none]:[minute padding:none]"
+);
+const TDX_TIME_SPACE: StaticFormatDescription = format_description!(
+    "[year padding:none]/[month padding:none]/[day padding:none] [hour padding:none]:[minute padding:none]"
+);
+/// MT4 日期 `YYYY.MM.DD`。
+const MT4_DATE: StaticFormatDescription =
+    format_description!("[year padding:none].[month padding:none].[day padding:none]");
+/// MT4 时间 `HH:MM:SS` 或 `HH:MM`。
+const MT4_TIME_SECONDS: StaticFormatDescription =
+    format_description!("[hour padding:none]:[minute padding:none]:[second padding:none]");
+const MT4_TIME_MINUTE: StaticFormatDescription =
+    format_description!("[hour padding:none]:[minute padding:none]");
 
 /// 本地数据导入格式（弹出菜单项，决定文件对话框的标题与扩展名过滤）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,18 +338,19 @@ fn tdx_title_meta(title: &str) -> Option<(String, String)> {
 /// 通达信时间字段：`YYYY/MM/DD` 或盘中 `YYYY/MM/DD-HH:MM`；按 UTC+8 解释。
 fn parse_tdx_time(raw: &str) -> Option<(i64, TimePrecision)> {
     let s = raw.trim();
-    for pattern in ["%Y/%m/%d-%H:%M", "%Y/%m/%d %H:%M"] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, pattern) {
-            let timestamp = ndt.and_utc().timestamp() - UTC8_OFFSET_SECONDS as i64;
-            return Some((timestamp, TimePrecision::DateTime));
-        }
+    let date_time = PlainDateTime::parse(s, &TDX_TIME_DASH)
+        .or_else(|_| PlainDateTime::parse(s, &TDX_TIME_SPACE))
+        .ok();
+    if let Some(local) = date_time {
+        return Some((utc8_timestamp(local), TimePrecision::DateTime));
     }
-    if let Ok(date) = NaiveDate::parse_from_str(s, "%Y/%m/%d") {
-        let ndt = date.and_hms_opt(0, 0, 0)?;
-        let timestamp = ndt.and_utc().timestamp() - UTC8_OFFSET_SECONDS as i64;
-        return Some((timestamp, TimePrecision::Date));
-    }
-    None
+    let date = Date::parse(s, &TDX_DATE).ok()?;
+    Some((utc8_timestamp(date.midnight()), TimePrecision::Date))
+}
+
+/// 无时区的 UTC+8 时刻换算成 Unix 时间戳：先按 UTC 取时间戳，再减去 8 小时。
+fn utc8_timestamp(local: PlainDateTime) -> i64 {
+    local.assume_utc().unix_timestamp() - i64::from(UTC8_OFFSET_SECONDS)
 }
 
 /// 解析 MT4/MT5 导出 CSV（无表头七列：`YYYY.MM.DD,HH:MM,开,高,低,收,量`）。
@@ -396,12 +420,12 @@ pub fn parse_mt4(text: &str) -> Result<Vec<Candle>, CsvError> {
 
 /// MT4 时间两列：日期 `YYYY.MM.DD` + `HH:MM[:SS]`；按 UTC+8 解释。
 fn parse_mt4_time(date: &str, time: &str) -> Option<i64> {
-    let date = NaiveDate::parse_from_str(date.trim(), "%Y.%m.%d").ok()?;
-    let t = time.trim();
-    let time = NaiveTime::parse_from_str(t, "%H:%M:%S")
-        .or_else(|_| NaiveTime::parse_from_str(t, "%H:%M"))
+    let date = Date::parse(date.trim(), &MT4_DATE).ok()?;
+    let time = time.trim();
+    let time = Time::parse(time, &MT4_TIME_SECONDS)
+        .or_else(|_| Time::parse(time, &MT4_TIME_MINUTE))
         .ok()?;
-    Some(date.and_time(time).and_utc().timestamp() - UTC8_OFFSET_SECONDS as i64)
+    Some(utc8_timestamp(date.with_time(time)))
 }
 
 fn intraday_interval(start: i64, end: i64) -> Option<IntervalId> {
@@ -412,35 +436,41 @@ fn intraday_interval(start: i64, end: i64) -> Option<IntervalId> {
     IntervalId::from_minutes(seconds / 60)
 }
 
-fn months_between(later: NaiveDate, earlier: NaiveDate) -> i32 {
-    (later.year() - earlier.year()) * 12 + later.month() as i32 - earlier.month() as i32
+fn months_between(later: Date, earlier: Date) -> i32 {
+    (later.year() - earlier.year()) * 12 + i32::from(u8::from(later.month()))
+        - i32::from(u8::from(earlier.month()))
 }
 
-fn last_workday(year: i32, month: u32) -> Option<NaiveDate> {
+/// 两个日期相差的天数（`later - earlier`）。
+fn days_between(earlier: Date, later: Date) -> i32 {
+    later.to_julian_day() - earlier.to_julian_day()
+}
+
+fn last_workday(year: i32, month: u32) -> Option<Date> {
     let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
+        (year.checked_add(1)?, 1)
     } else {
-        (year, month + 1)
+        (year, month.checked_add(1)?)
     };
-    let mut date = NaiveDate::from_ymd_opt(next_year, next_month, 1)?.pred_opt()?;
-    while matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
-        date = date.pred_opt()?;
+    let mut date = date_from_ymd(next_year, next_month, 1)?.previous_day()?;
+    while matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday) {
+        date = date.previous_day()?;
     }
     Some(date)
 }
 
 /// 通达信周线：相邻两根相差恰好一周，且都以周五收盘打标。
-fn is_tdx_week(first: NaiveDate, second: NaiveDate) -> bool {
-    (second - first).num_days() == 7
-        && first.weekday() == chrono::Weekday::Fri
-        && second.weekday() == chrono::Weekday::Fri
+fn is_tdx_week(first: Date, second: Date) -> bool {
+    days_between(first, second) == 7
+        && first.weekday() == Weekday::Friday
+        && second.weekday() == Weekday::Friday
 }
 
 /// 通达信月线：相邻两个月，且都是各自月份的最后一个工作日。
-fn is_tdx_month(first: NaiveDate, second: NaiveDate) -> bool {
+fn is_tdx_month(first: Date, second: Date) -> bool {
     months_between(second, first) == 1
-        && last_workday(first.year(), first.month()) == Some(first)
-        && last_workday(second.year(), second.month()) == Some(second)
+        && last_workday(first.year(), month_number(first.month())) == Some(first)
+        && last_workday(second.year(), month_number(second.month())) == Some(second)
 }
 
 /// 周期识别考察的起始 K 线数。
@@ -457,16 +487,15 @@ fn infer_tdx_interval(candles: &[Candle], precision: TimePrecision) -> IntervalI
     if precision == TimePrecision::DateTime {
         return intraday_interval(first.time, second.time).unwrap_or(IntervalId::Custom);
     }
-    let dates: Vec<NaiveDate> = candles
+    let dates: Vec<Date> = candles
         .iter()
         .take(INTERVAL_PROBE_BARS)
         .filter_map(|candle| ts_date_utc8(candle.time))
         .collect();
     // 规则按日、周、月依次尝试：起始几根里只要有一对相邻 K 线满足条件就认定。
-    let has_pair = |rule: fn(NaiveDate, NaiveDate) -> bool| {
-        dates.windows(2).any(|pair| rule(pair[0], pair[1]))
-    };
-    if has_pair(|first, second| (second - first).num_days() == 1) {
+    let has_pair =
+        |rule: fn(Date, Date) -> bool| dates.windows(2).any(|pair| rule(pair[0], pair[1]));
+    if has_pair(|first, second| days_between(first, second) == 1) {
         return IntervalId::D1;
     }
     if has_pair(is_tdx_week) {
@@ -489,13 +518,13 @@ fn infer_mt4_interval(candles: &[Candle]) -> IntervalId {
     else {
         return IntervalId::Custom;
     };
-    let days = (second_date - first_date).num_days();
+    let days = days_between(first_date, second_date);
     if days == 1 {
         return IntervalId::D1;
     }
     if days == 7
-        && first_date.weekday() == chrono::Weekday::Sun
-        && second_date.weekday() == chrono::Weekday::Sun
+        && first_date.weekday() == Weekday::Sunday
+        && second_date.weekday() == Weekday::Sunday
     {
         return IntervalId::W1;
     }

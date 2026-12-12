@@ -2,7 +2,6 @@
 
 use super::super::*;
 use super::common::*;
-use chrono::DateTime;
 
 #[test]
 fn client_merges_pages_and_preserves_partial_warning() {
@@ -200,15 +199,16 @@ fn client_rejects_count_mismatch() {
 
 #[test]
 fn client_rejects_cross_page_duplicate_or_unordered_timestamps() {
-    let base = DateTime::parse_from_rfc3339("2026-01-01T00:00:00+08:00").unwrap();
+    let base = parse_rfc3339("2026-01-01T00:00:00+08:00").unwrap();
     // 第二页首根：与第一页最后一根相同 → 重复；早于第一页最后一根 → 乱序。
     let timestamps = [
-        base + chrono::Duration::minutes((PAGE_LIMIT - 1) as i64 * 5),
-        base + chrono::Duration::minutes(5),
+        base + time::SignedDuration::minutes((PAGE_LIMIT - 1) as i64 * 5),
+        base + time::SignedDuration::minutes(5),
     ];
     for timestamp in timestamps {
         let second = edited_page(PAGE_LIMIT, 1, |value| {
-            value["data"]["bars"][0]["timestamp"] = serde_json::json!(timestamp.to_rfc3339());
+            value["data"]["bars"][0]["timestamp"] =
+                serde_json::json!(timestamp.format(&Rfc3339).unwrap());
         });
         let (url, _requests, server) = serve(vec![(200, page(0, PAGE_LIMIT)), (200, second)]);
         let client = TapeHubHttpClient::new(url, "").unwrap();
@@ -219,7 +219,7 @@ fn client_rejects_cross_page_duplicate_or_unordered_timestamps() {
                     if message.contains("第 5001 根") && message.contains("时间戳重复或乱序")
             ),
             "第二页首根时间 {} 应被拒绝",
-            timestamp.to_rfc3339()
+            timestamp.format(&Rfc3339).unwrap()
         );
         server.join().unwrap();
     }

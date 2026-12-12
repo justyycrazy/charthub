@@ -104,7 +104,7 @@ fn box_edit_undo_history_is_isolated_by_tab() {
 #[test]
 fn calendar_month_state_is_isolated_by_tab() {
     let mut app = test_app();
-    app.tabs[0].draft.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 15);
+    app.tabs[0].draft.date_from = crate::model::timestamp::date_from_ymd(2026, 1, 15);
     let ctx = egui::Context::default();
     crate::theme::apply(&ctx);
 
@@ -135,8 +135,8 @@ fn calendar_month_state_is_isolated_by_tab() {
     // 同上：B 标签的「开始日期」行。
     run_chart_config_ui(&mut app, &ctx, click_events(egui::pos2(120.0, row.y)));
     let output = run_chart_config_ui(&mut app, &ctx, Vec::new());
-    let today = crate::model::market::today_utc8();
-    let current_month = today.format("%Y年%m月").to_string();
+    let today = crate::model::timestamp::today_utc8();
+    let current_month = format!("{}年{:02}月", today.year(), u8::from(today.month()));
     assert!(text_center(&output, |text| text == current_month).is_some());
     assert!(text_center(&output, |text| text == "2025年12月").is_none());
 }

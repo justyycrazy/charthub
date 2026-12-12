@@ -173,8 +173,8 @@ pub(super) fn tapehub_draft() -> DraftConfig {
     draft.exchange = Some(crate::model::market::Exchange::Sse);
     draft.code = "600519".to_owned();
     draft.interval = Some(crate::model::market::IntervalId::D1);
-    draft.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1);
-    draft.date_to = chrono::NaiveDate::from_ymd_opt(2026, 1, 2);
+    draft.date_from = crate::model::timestamp::date_from_ymd(2026, 1, 1);
+    draft.date_to = crate::model::timestamp::date_from_ymd(2026, 1, 2);
     draft
 }
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 #[test]
 fn interval_defaults_cover_all_periods() {
-    let d = |y, m, day| chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap();
+    let d = |y, m, day| date_from_ymd(y, m, day).unwrap();
     let today = d(2026, 11, 24);
     for (interval, expected) in [
         (IntervalId::M5, d(2026, 10, 24)),
@@ -30,12 +30,12 @@ fn interval_defaults_cover_all_periods() {
 fn reselecting_current_interval_intentionally_resets_dates() {
     let mut draft = DraftConfig::new();
     draft.select_interval(IntervalId::D1);
-    draft.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1);
-    draft.date_to = chrono::NaiveDate::from_ymd_opt(2026, 1, 2);
+    draft.date_from = date_from_ymd(2026, 1, 1);
+    draft.date_to = date_from_ymd(2026, 1, 2);
 
-    let before = crate::model::market::today_utc8();
+    let before = crate::model::timestamp::today_utc8();
     draft.select_interval(IntervalId::D1);
-    let after = crate::model::market::today_utc8();
+    let after = crate::model::timestamp::today_utc8();
     let actual = (draft.date_from, draft.date_to);
     assert!(
         actual == default_date_range_for_interval(IntervalId::D1, before)
@@ -45,7 +45,7 @@ fn reselecting_current_interval_intentionally_resets_dates() {
 
 #[test]
 fn month_subtraction_clamps_to_target_month_end() {
-    let d = |y, m, day| chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap();
+    let d = |y, m, day| date_from_ymd(y, m, day).unwrap();
     assert_eq!(date_months_before(d(2025, 12, 31), 1), d(2025, 11, 30));
     assert_eq!(date_months_before(d(2024, 3, 31), 1), d(2024, 2, 29));
     assert_eq!(date_months_before(d(2024, 2, 29), 12), d(2023, 2, 28));
@@ -74,8 +74,8 @@ fn applied(chart_type: ChartType) -> AppliedChart {
         exchange: Some(crate::model::market::Exchange::Sse),
         chart_type,
         interval: IntervalId::D1,
-        date_from: chrono::NaiveDate::from_ymd_opt(2025, 11, 24),
-        date_to: chrono::NaiveDate::from_ymd_opt(2026, 11, 24),
+        date_from: date_from_ymd(2025, 11, 24),
+        date_to: date_from_ymd(2026, 11, 24),
         precision: 2,
         data_id: 1,
         data: sample_candles(),
@@ -105,16 +105,16 @@ fn asset_changes_preserve_code_interval_and_dates() {
     draft.segment = Some(MarketSegment::CnMain);
     draft.exchange = Some(Exchange::Shfe);
     draft.select_interval(IntervalId::D1);
-    draft.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1);
-    draft.date_to = chrono::NaiveDate::from_ymd_opt(2026, 1, 2);
+    draft.date_from = date_from_ymd(2026, 1, 1);
+    draft.date_to = date_from_ymd(2026, 1, 2);
 
     draft.select_asset(AssetType::Stock);
     assert_eq!(draft.code, "AU");
     assert_eq!(draft.segment, None);
     assert_eq!(draft.exchange, None);
     assert_eq!(draft.interval, Some(IntervalId::D1));
-    assert_eq!(draft.date_from, chrono::NaiveDate::from_ymd_opt(2026, 1, 1));
-    assert_eq!(draft.date_to, chrono::NaiveDate::from_ymd_opt(2026, 1, 2));
+    assert_eq!(draft.date_from, date_from_ymd(2026, 1, 1));
+    assert_eq!(draft.date_to, date_from_ymd(2026, 1, 2));
 
     draft.segment = Some(MarketSegment::CnStock);
     draft.exchange = Some(Exchange::Sse);
@@ -133,9 +133,9 @@ fn confirmation_validation_follows_field_order() {
     assert_eq!(draft.confirmation_error(), Some("请选择时间周期"));
     draft.interval = Some(IntervalId::D1);
     assert_eq!(draft.confirmation_error(), Some("请选择开始日期"));
-    draft.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1);
+    draft.date_from = date_from_ymd(2026, 1, 1);
     assert_eq!(draft.confirmation_error(), Some("请选择结束日期"));
-    draft.date_to = chrono::NaiveDate::from_ymd_opt(2026, 1, 2);
+    draft.date_to = date_from_ymd(2026, 1, 2);
     assert_eq!(draft.confirmation_error(), Some("请选择资产类型"));
 
     draft.asset_type = Some(AssetType::Commodity);
@@ -228,7 +228,7 @@ fn favorite_state_uses_interval_and_date_range() {
     assert!(!other_interval.is_favorite(&favorites));
 
     let mut other_dates = chart;
-    other_dates.date_from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1);
+    other_dates.date_from = date_from_ymd(2026, 1, 1);
     assert!(!other_dates.is_favorite(&favorites));
 }
 
@@ -279,9 +279,9 @@ fn status_time_range_uses_first_and_last_rows() {
     let mut chart = applied(ChartType::Candlestick);
     chart.interval = IntervalId::M5;
     let timestamp = |value| {
-        chrono::DateTime::parse_from_rfc3339(value)
+        crate::data::tapehub_http::parse_rfc3339(value)
             .unwrap()
-            .timestamp()
+            .unix_timestamp()
     };
     let mut data = sample_candles().as_ref().clone();
     data[0].time = timestamp("2024-06-03T09:30:00+08:00");

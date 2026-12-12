@@ -28,8 +28,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 通达信导出文件为 GBK 编码（无 BOM）；GB18030 是 GBK 的官方超集，导入时用它解码。
 encoding_rs = "0.8"
-# RFC3339 时间解析 / 格式化与 UTC 当前时间；不启用本地时区数据库。
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+# 日期与时间：数据文件的日期解析、UTC+8 显示、月份回退与 RFC3339。
+# 取代已无人维护的 chrono（RUSTSEC-2026-0543）。不启用 local-offset：读取本地时区需要 unsafe，
+# 且本项目一律按固定的 UTC+8 显示。
+time = { version = "0.3", default-features = false, features = [
+    "std",
+    "parsing",
+    "formatting",
+    "macros",
+] }
 thiserror = "1"
 rfd = "0.15"
 directories = "5"

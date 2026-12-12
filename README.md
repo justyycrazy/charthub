@@ -17,7 +17,7 @@ cargo build --release
 
 依赖版本已在 `Cargo.lock` 中锁定。真实行情默认读取 `http://127.0.0.1:8000`，可在应用「设置 → TapeHub」修改地址并测试 `/health`。设置中的「数据查询超时」支持 1～60 秒，默认 10 秒，只影响图表确认按钮发起的 bars 分页请求；超出该范围的配置值会在加载时恢复默认 10 秒。连接阶段始终有 30 秒上限。「定时轮询」支持 0～300 秒，默认 60 秒，地址非空时在后台定时请求 `/health`，0 秒禁止轮询。标准码解析与单次健康检查均固定 3 秒超时，不受这两个设置影响。TapeHub 自身的启动、Provider 凭据与 adapter 配置见 TapeHub 项目文档。
 
-`X-Api-Key` 默认为空，输入时掩码显示，失焦、点击验证或关闭设置时保存。只有配置非空时才能点击「验证」，验证在后台请求 `/v1/capabilities`，固定 3 秒超时。配置非空时，capabilities、标准码解析和 bars 全部分页请求均携带 `X-Api-Key`；手动测试与定时轮询使用的 `/health` 始终不携带。客户端禁止自动跟随 HTTP 重定向，避免认证头被转发到其他源；单个 HTTP 响应限制为 32 MiB，超限时明确报错。
+`X-Api-Key` 默认为空，输入时掩码显示，失焦、点击验证或关闭设置时保存。只有配置非空时才能点击「验证」，验证在后台请求 `/v1/capabilities`，固定 3 秒超时。配置非空时，capabilities、标准码解析和 bars 全部分页请求均携带 `X-Api-Key`；手动测试与定时轮询使用的 `/health` 始终不携带。客户端禁止自动跟随 HTTP 重定向，避免认证头被转发到其他源；单个 HTTP 响应限制为 32 MiB，超限时明确报错。客户端始终直连，不使用环境变量（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 等）或系统设置里的代理：即使系统配置了代理，访问 `127.0.0.1` 上的 TapeHub 也不会被转走。
 
 状态点的黄色只用于启动、手动测试或地址变更后实际进行中的检查。地址变更会立即检查新地址，旧地址尚未返回的结果会被忽略；后台静默轮询不再切入黄色，只在结果返回后更新绿色或红色。
 
@@ -98,6 +98,7 @@ src/
     market.rs            资产、市场段、交易所、周期、Candle 与代码工具
     favorite.rs          按完整 TapeHub 查询配置收藏
     settings.rs          设置持久化（JSON）
+    timestamp.rs         Unix 时间戳与 UTC+8 日期的换算、显示格式、日期解析
   data/
     mod.rs               数据层入口
     test_candles.rs      仅测试编译的确定性 OHLCV 夹具
@@ -125,6 +126,7 @@ tests/
 - `Cargo.toml` 的 `[lints]` 与 `clippy.toml` 禁止生产代码里的 `unwrap` / `expect` / `panic`、不带 `reason` 的 `#[allow]`，以及布尔函数参数；测试代码不受 panic 类规则限制。
 - `ohmyrust audit` 做零编译的静态审计；确属必要的例外记录在 `.ohmyrust/project.json` 的 `waivers` 里，每条带文件范围与理由。
 - `just check` 跑 fmt 与 clippy，`just test` 跑测试。
+- `cargo deny check` 按 `deny.toml` 检查依赖的安全公告、许可证与来源（本机需装有 cargo-deny，取公告库需要能访问 GitHub；不在 CI 里执行）。
 - GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上执行同样的检查。
 
 ## 核心设计

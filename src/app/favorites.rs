@@ -6,6 +6,7 @@ use crate::app::{ChartHubApp, ConfigFile, NavMode, TAPEHUB_FEEDS};
 use crate::model::favorite::{FavoriteItem, FavoriteStore};
 use crate::model::market::{AssetType, MarketSegment, SourceId};
 use crate::model::settings::{self, Loaded};
+use crate::model::timestamp::fmt_date;
 use crate::state::{DEFAULT_TAPEHUB_FEED, DraftConfig, ToastKind};
 
 pub(crate) fn load_favorites(path: Option<&std::path::Path>) -> Loaded<FavoriteStore> {
@@ -59,8 +60,6 @@ impl ChartHubApp {
             self.push_toast(ToastKind::Error, "收藏配置不完整", None);
             return;
         };
-        let date =
-            |date: Option<chrono::NaiveDate>| date.map(|date| date.format("%Y-%m-%d").to_string());
         let favorite = FavoriteItem {
             instrument: applied.display_code.clone(),
             provider: applied.provider.clone(),
@@ -72,8 +71,8 @@ impl ChartHubApp {
             segment: applied.segment,
             exchange,
             interval: applied.interval,
-            date_from: date(applied.date_from),
-            date_to: date(applied.date_to),
+            date_from: applied.date_from.map(fmt_date),
+            date_to: applied.date_to.map(fmt_date),
         };
         let describe = applied.name;
         if self.favorites.toggle(favorite) {

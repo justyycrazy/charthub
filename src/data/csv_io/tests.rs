@@ -159,13 +159,13 @@ fn fixtures_path(rel: &str) -> std::path::PathBuf {
 
 /// 以 UTC+8 约定构造期望时间戳（与解析器约定一致）。
 fn utc8(date: (i32, u32, u32), hms: (u32, u32, u32)) -> i64 {
-    NaiveDate::from_ymd_opt(date.0, date.1, date.2)
+    let time = Time::from_hms(hms.0 as u8, hms.1 as u8, hms.2 as u8).unwrap();
+    date_from_ymd(date.0, date.1, date.2)
         .unwrap()
-        .and_hms_opt(hms.0, hms.1, hms.2)
-        .unwrap()
-        .and_utc()
-        .timestamp()
-        - UTC8_OFFSET_SECONDS as i64
+        .with_time(time)
+        .assume_utc()
+        .unix_timestamp()
+        - i64::from(UTC8_OFFSET_SECONDS)
 }
 
 fn candle_at(time: i64) -> Candle {

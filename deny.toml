@@ -16,6 +16,15 @@ allow = [
   "ISC",
   "Unicode-3.0",
   "Zlib",
+  # 以下四项来自无法控制的间接依赖，都与本项目（MIT）兼容。
+  # Boost Software License 1.0，宽松许可：clipboard-win 与 error-code（经 eframe 的剪贴板支持）。
+  "BSL-1.0",
+  # 文件级弱 copyleft，原样使用不要求本项目开源：option-ext（经 directories）。
+  "MPL-2.0",
+  # 字体许可证：eframe 的 default_fonts 特性把默认字体打包进二进制，
+  # 其中 Ubuntu 字体适用 Ubuntu Font Licence，其余为 SIL Open Font License。
+  "OFL-1.1",
+  "Ubuntu-font-1.0",
 ]
 confidence-threshold = 0.8
 

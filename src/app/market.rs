@@ -8,9 +8,10 @@ use crate::app::{ChartHubApp, MAX_OHLCV_BYTES, TapeHubStatus};
 use crate::charts::point_figure::validate_volume_number_data;
 use crate::data::tapehub_http::{
     BarsRequest, InstrumentCandidate, TapeHubBars, TapeHubError, TapeHubHttpClient,
-    build_bars_request,
+    build_bars_request, parse_rfc3339,
 };
-use crate::model::market::{InstrumentRef, SourceId, TimePrecision, now_ts};
+use crate::model::market::{InstrumentRef, SourceId, TimePrecision};
+use crate::model::timestamp::now_ts;
 use crate::state::{
     AppliedChart, CandleView, ConfirmedSelection, DraftConfig, PendingCsv, ToastKind,
     infer_precision,
@@ -435,9 +436,9 @@ impl ChartHubApp {
                     notices.insert(0, "数据可能不完整".to_owned());
                 }
                 let count = result.candles.len();
-                let loaded_at = chrono::DateTime::parse_from_rfc3339(&result.received_at)
-                    .map(|time| time.timestamp())
-                    .unwrap_or_else(|_| now_ts());
+                let loaded_at = parse_rfc3339(&result.received_at)
+                    .map(|time| time.unix_timestamp())
+                    .unwrap_or_else(now_ts);
                 let data = Arc::new(result.candles);
                 if self.would_exceed_data_budget(tab_id, &data) {
                     if job.feedback == Feedback::Toast {

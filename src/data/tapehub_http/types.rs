@@ -1,9 +1,10 @@
 //! TapeHub API 的线格式：请求与响应的类型、JSON 结构与 K 线转换。
 
-use chrono::DateTime;
 use serde::Deserialize;
+use time::OffsetDateTime;
 
 use super::error::TapeHubError;
+use super::parse_rfc3339;
 use crate::model::market::{Candle, InstrumentRef};
 
 /// bars 分页请求的每页条数。
@@ -83,9 +84,9 @@ pub(super) fn convert_bars(
         .enumerate()
         .map(|(index, bar)| {
             let row = offset + index + 1;
-            let timestamp = DateTime::parse_from_rfc3339(&bar.timestamp)
-                .map_err(|_| TapeHubError::InvalidData(format!("第 {row} 根 K 线时间戳无效")))?
-                .timestamp();
+            let timestamp = parse_rfc3339(&bar.timestamp)
+                .map(OffsetDateTime::unix_timestamp)
+                .ok_or_else(|| TapeHubError::InvalidData(format!("第 {row} 根 K 线时间戳无效")))?;
             let required = |value: Option<f64>, field: &str| {
                 value.ok_or_else(|| {
                     TapeHubError::InvalidData(format!("第 {row} 根 K 线缺少 {field}"))

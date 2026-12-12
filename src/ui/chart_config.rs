@@ -2,14 +2,15 @@
 //! 各分区以分隔线划分。周期「未定义」档位不在可选行中，仅本地数据文件
 //! 无法识别周期时以禁用形式显示。图表类型已移至右侧工具栏的左中右切换控件。
 
-use chrono::Datelike;
 use egui::TextStyle;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, pos2, vec2,
 };
+use time::{Date, Month};
 
 use crate::app::ChartHubApp;
 use crate::model::market::{ASSET_TYPES, Exchange, IntervalId, MarketSegment};
+use crate::model::timestamp::{date_from_ymd, fmt_date, month_number, today_utc8};
 use crate::theme::palette as pal;
 use crate::ui::widgets::{
     Enabled, Icon, MenuEntry, chip, icon_button, icon_button_at, paint_icon, popup_menu_entry,
@@ -473,14 +474,14 @@ fn calendar_row(
     ui: &mut egui::Ui,
     id_salt: &str,
     placeholder: &str,
-    value: &mut Option<chrono::NaiveDate>,
+    value: &mut Option<Date>,
     enabled: Enabled,
 ) {
     let enabled = enabled == Enabled::Yes;
     let id = ui.make_persistent_id(("ch_calendar", id_salt));
     let set = value.is_some();
     let text = match value {
-        Some(d) => format!("{}  {}", placeholder, d.format("%Y-%m-%d")),
+        Some(d) => format!("{}  {}", placeholder, fmt_date(*d)),
         None => placeholder.to_owned(),
     };
     let color = if !enabled {
@@ -562,16 +563,12 @@ fn calendar_row(
 const CALENDAR_GRID_W: f32 = 7.0 * 26.0 + 6.0 * 2.0;
 
 /// 月历弹窗：年月导航 + 星期表头 + 日格（周一起始）。返回本次点选的日期。
-fn calendar_popup(
-    ui: &mut egui::Ui,
-    id: egui::Id,
-    current: Option<chrono::NaiveDate>,
-) -> Option<chrono::NaiveDate> {
+fn calendar_popup(ui: &mut egui::Ui, id: egui::Id, current: Option<Date>) -> Option<Date> {
     // 今天按 UTC+8（与数据 / 状态栏日期口径一致）。
-    let today = crate::model::market::today_utc8();
+    let today = today_utc8();
     let (y0, m0) = current
-        .map(|d| (d.year(), d.month()))
-        .unwrap_or((today.year(), today.month()));
+        .map(|d| (d.year(), month_number(d.month())))
+        .unwrap_or((today.year(), month_number(today.month())));
     let (mut year, mut month) = ui.memory_mut(|m| {
         *m.data
             .get_temp_mut_or_insert_with(id.with("ym"), || (y0, m0))
@@ -651,15 +648,15 @@ fn calendar_popup(
                 });
             }
             ui.end_row();
-            let first = chrono::NaiveDate::from_ymd_opt(year, month, 1);
+            let first = date_from_ymd(year, month, 1);
             let lead = first
-                .map(|d| d.weekday().num_days_from_monday())
+                .map(|d| d.weekday().number_days_from_monday())
                 .unwrap_or(0) as usize;
             for _ in 0..lead {
                 ui.label("");
             }
             for day in 1..=days_in_month(year, month) {
-                let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
+                let Some(date) = date_from_ymd(year, month, day) else {
                     continue;
                 };
                 let selected = current == Some(date);
@@ -696,15 +693,10 @@ fn calendar_popup(
     picked
 }
 
-/// 某年某月的天数。
+/// 某年某月的天数；月份非法时按 30 天处理。
 fn days_in_month(year: i32, month: u32) -> u32 {
-    let (ny, nm) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
-        .and_then(|d| d.pred_opt())
-        .map(|d| d.day())
-        .unwrap_or(30)
+    u8::try_from(month)
+        .ok()
+        .and_then(|m| Month::try_from(m).ok())
+        .map_or(30, |m| u32::from(m.length(year)))
 }

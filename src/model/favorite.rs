@@ -1,9 +1,10 @@
 //! TapeHub 查询收藏；本地文件不支持收藏。
 
-use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use time::Date;
 
 use crate::model::market::{AssetType, Exchange, IntervalId, MarketSegment};
+use crate::model::timestamp::{fmt_date, parse_date};
 
 pub const FAVORITE_STORE_VERSION: u32 = 1;
 
@@ -38,13 +39,10 @@ impl FavoriteItem {
         )
     }
 
-    pub fn date_range(&self) -> Result<(Option<NaiveDate>, Option<NaiveDate>), String> {
-        fn parse(value: Option<&str>) -> Result<Option<NaiveDate>, String> {
+    pub fn date_range(&self) -> Result<(Option<Date>, Option<Date>), String> {
+        fn parse(value: Option<&str>) -> Result<Option<Date>, String> {
             value
-                .map(|value| {
-                    NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                        .map_err(|_| format!("无效收藏日期：{value}"))
-                })
+                .map(|value| parse_date(value).ok_or_else(|| format!("无效收藏日期：{value}")))
                 .transpose()
         }
         Ok((
@@ -128,11 +126,11 @@ impl FavoriteStore {
         &self,
         instrument: &str,
         interval: IntervalId,
-        date_from: Option<NaiveDate>,
-        date_to: Option<NaiveDate>,
+        date_from: Option<Date>,
+        date_to: Option<Date>,
     ) -> bool {
-        let date_from = date_from.map(|date| date.format("%Y-%m-%d").to_string());
-        let date_to = date_to.map(|date| date.format("%Y-%m-%d").to_string());
+        let date_from = date_from.map(fmt_date);
+        let date_to = date_to.map(fmt_date);
         self.items.iter().any(|item| {
             item.instrument == instrument
                 && item.interval == interval
@@ -171,6 +169,7 @@ impl FavoriteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::timestamp::date_from_ymd;
 
     fn sample(instrument: &str, interval: IntervalId, from: &str, to: &str) -> FavoriteItem {
         FavoriteItem {
@@ -213,8 +212,8 @@ mod tests {
         assert!(store.contains(
             &base.instrument,
             base.interval,
-            Some(NaiveDate::from_ymd_opt(2026, 10, 24).unwrap()),
-            Some(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()),
+            Some(date_from_ymd(2026, 10, 24).unwrap()),
+            Some(date_from_ymd(2026, 11, 24).unwrap()),
         ));
         assert!(!store.toggle(base));
         assert_eq!(store.items.len(), 3);
@@ -268,10 +267,7 @@ mod tests {
         assert_eq!(favorite.date_range_label(), "2026-01-01 ~ 2026-06-30");
         assert_eq!(
             favorite.date_range().unwrap(),
-            (
-                NaiveDate::from_ymd_opt(2026, 1, 1),
-                NaiveDate::from_ymd_opt(2026, 6, 30),
-            )
+            (date_from_ymd(2026, 1, 1), date_from_ymd(2026, 6, 30),)
         );
         let mut invalid = favorite;
         invalid.date_from = Some("2026/01/01".to_owned());

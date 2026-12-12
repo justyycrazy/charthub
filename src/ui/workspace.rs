@@ -9,7 +9,8 @@ use egui::{
 use crate::app::ChartHubApp;
 use crate::charts::grid_chart::Interaction;
 use crate::charts::point_figure::REVERSAL_CHOICES;
-use crate::model::market::{ChartType, SourceId, fmt_price, fmt_ts};
+use crate::model::market::{ChartType, SourceId, fmt_price};
+use crate::model::timestamp::{TsFormat, fmt_ts};
 use crate::state::MAX_TABS;
 use crate::theme::palette as pal;
 use crate::ui::widgets::{Enabled, Icon, icon_button, paint_icon, tool_button};
@@ -584,7 +585,7 @@ fn status_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let time_text = if loaded_at > 0 {
-                        format!("更新 {} · UTC+8", fmt_ts(loaded_at, "%Y-%m-%d %H:%M:%S"))
+                        format!("更新 {} · UTC+8", fmt_ts(loaded_at, TsFormat::Second))
                     } else {
                         "UTC+8".to_owned()
                     };

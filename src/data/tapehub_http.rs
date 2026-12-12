@@ -1,5 +1,6 @@
 //! TapeHub 公共 HTTP API 客户端。所有阻塞方法都必须从后台线程调用。
 //! 客户端禁止自动重定向，避免认证头被转发到其他源；单个响应限制为 32 MiB。
+//! 客户端始终直连，不使用环境变量或系统设置里的代理。
 //! 错误类型在 [`error`]，请求 / 响应的线格式在 [`types`]。
 
 mod error;
@@ -8,8 +9,10 @@ mod types;
 use std::io::Read;
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone};
 use serde::de::DeserializeOwned;
+use time::format_description::well_known::Rfc3339;
+use time::macros::{date, time};
+use time::{Date, OffsetDateTime, Time};
 
 // 对外接口的路径保持 `crate::data::tapehub_http::X` 不变。
 pub use error::TapeHubError;
@@ -21,12 +24,18 @@ pub(crate) use error::{FIXED_TIMEOUT_SECONDS, TimeoutSource};
 use types::TapeHubBar;
 
 use super::{sanitize_untrusted_text, truncate_utf8, truncate_utf8_with_note};
-use crate::model::market::{AssetType, Exchange, IntervalId, MarketSegment, UTC8_OFFSET_SECONDS};
+use crate::model::market::{AssetType, Exchange, IntervalId, MarketSegment};
+use crate::model::timestamp::UTC8;
 use error::{
     CLIENT_FALLBACK_TIMEOUT_SECONDS, CONNECT_TIMEOUT_SECONDS, RequestTimeout, read_error,
     send_error,
 };
 use types::{BarsEnvelope, ErrorEnvelope, PAGE_LIMIT, ResolveEnvelope, convert_bars};
+
+/// 日期区间的结束时刻：结束日期的最后一纳秒。
+const END_OF_DAY: Time = time!(23:59:59.999999999);
+/// 未指定开始日期时的起点。
+const EPOCH_DATE: Date = date!(1970 - 01 - 01);
 
 const MAX_PAGES: usize = 8;
 const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
@@ -176,6 +185,8 @@ impl TapeHubHttpClient {
     pub fn new(base_url: impl Into<String>, api_key: &str) -> Result<Self, TapeHubError> {
         let client = reqwest::blocking::Client::builder()
             .user_agent("ChartHub/0.1")
+            // 始终直连：环境变量（HTTP_PROXY 等）和系统代理设置都不参与。
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(CLIENT_FALLBACK_TIMEOUT_SECONDS))
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECONDS))
@@ -337,7 +348,7 @@ impl TapeHubHttpClient {
                 response_instrument = Some(data.instrument.clone());
                 variant = meta.variant.clone();
             }
-            DateTime::parse_from_rfc3339(&meta.received_at).map_err(|_| {
+            parse_rfc3339(&meta.received_at).ok_or_else(|| {
                 TapeHubError::InvalidData("meta.received_at 不是 RFC3339 时间".to_owned())
             })?;
             received_at = meta.received_at;
@@ -478,7 +489,7 @@ pub fn build_bars_request(
     exchange: Option<Exchange>,
     code: &str,
     interval: IntervalId,
-    date_range: (Option<NaiveDate>, Option<NaiveDate>),
+    date_range: (Option<Date>, Option<Date>),
 ) -> Result<BarsRequest, TapeHubError> {
     let asset_type = tapehub_asset_type(asset, segment)?;
     let instrument = build_instrument(asset, segment, exchange, code)?;
@@ -587,37 +598,38 @@ pub fn build_instrument(
     }
 }
 
+/// 解析服务端给出的 RFC3339 时间（`meta.received_at`、K 线 `timestamp`）。
+/// `time` 不限制日期与时间之间的分隔符，这里按 RFC 3339 收紧为 `T`、`t` 或空格；
+/// 解析不了时返回 `None`。
+pub fn parse_rfc3339(text: &str) -> Option<OffsetDateTime> {
+    // RFC3339 的日期 `YYYY-MM-DD` 固定 10 个字节，第 11 个就是分隔符。
+    if !matches!(text.as_bytes().get(10), Some(b'T' | b't' | b' ')) {
+        return None;
+    }
+    OffsetDateTime::parse(text, &Rfc3339).ok()
+}
+
+/// 把请求区间的两个端点写成 RFC3339：开始日期的 00:00:00 到结束日期的最后一纳秒，
+/// 均为 UTC+8；未指定结束日期时取当前时刻。
 fn tapehub_date_range(
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
+    from: Option<Date>,
+    to: Option<Date>,
 ) -> Result<(String, String), TapeHubError> {
-    let offset =
-        FixedOffset::east_opt(UTC8_OFFSET_SECONDS).ok_or(TapeHubError::InvalidDateRange)?;
-    // 未指定开始日期时从 1970-01-01（NaiveDate 的默认值）起。
-    let from = from.unwrap_or_default();
-    let start_naive = from
-        .and_hms_opt(0, 0, 0)
-        .ok_or(TapeHubError::InvalidDateRange)?;
-    let start = offset
-        .from_local_datetime(&start_naive)
-        .single()
-        .ok_or(TapeHubError::InvalidDateRange)?;
+    let in_utc8 = |date: Date, time: Time| OffsetDateTime::new_in_offset(date, time, UTC8);
+    let start = in_utc8(from.unwrap_or(EPOCH_DATE), Time::MIDNIGHT);
     let end = match to {
-        Some(date) => {
-            let naive = date
-                .and_hms_nano_opt(23, 59, 59, 999_999_999)
-                .ok_or(TapeHubError::InvalidDateRange)?;
-            offset
-                .from_local_datetime(&naive)
-                .single()
-                .ok_or(TapeHubError::InvalidDateRange)?
-        }
-        None => chrono::Utc::now().with_timezone(&offset),
+        Some(date) => in_utc8(date, END_OF_DAY),
+        None => OffsetDateTime::now_utc().to_offset(UTC8),
     };
     if start >= end {
         return Err(TapeHubError::InvalidDateRange);
     }
-    Ok((start.to_rfc3339(), end.to_rfc3339()))
+    let to_text = |instant: OffsetDateTime| {
+        instant
+            .format(&Rfc3339)
+            .map_err(|_| TapeHubError::InvalidDateRange)
+    };
+    Ok((to_text(start)?, to_text(end)?))
 }
 
 pub fn normalize_base_url(raw: &str) -> String {

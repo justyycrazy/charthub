@@ -1,8 +1,10 @@
 //! 行情领域基础类型：图表类型、品种类型、周期、K 线与品种信息，
-//! 以及通用格式化工具。
+//! 以及通用格式化工具。时间的换算与显示见 [`super::timestamp`]。
 
-use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
+use time::Date;
+
+use super::timestamp::ts_date_utc8;
 
 /// 图表类型：K 线图、点数图、量数图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -536,9 +538,6 @@ pub fn sanitize_code_input(raw: &str) -> String {
         .collect()
 }
 
-/// UTC+8 固定偏移（秒）。
-pub const UTC8_OFFSET_SECONDS: i32 = 8 * 3600;
-
 /// 价格按精度格式化；会被定点格式舍入为零的非零极小值改用科学计数法。
 pub fn fmt_price(v: f64, precision: u32) -> String {
     if !v.is_finite() {
@@ -573,35 +572,12 @@ pub fn fmt_volume(v: f64) -> String {
     }
 }
 
-/// Unix 时间戳按 UTC+8 格式化。
-pub fn fmt_ts(ts: i64, pattern: &str) -> String {
-    let offset = match FixedOffset::east_opt(UTC8_OFFSET_SECONDS) {
-        Some(o) => o,
-        None => return "—".to_owned(),
-    };
-    match DateTime::from_timestamp(ts, 0) {
-        Some(dt) => dt.with_timezone(&offset).format(pattern).to_string(),
-        None => "—".to_owned(),
-    }
-}
-
-/// 时间戳对应的 UTC+8 日期（与 [`fmt_ts`] 显示一致）。
-pub fn ts_date_utc8(ts: i64) -> Option<chrono::NaiveDate> {
-    let offset = FixedOffset::east_opt(UTC8_OFFSET_SECONDS)?;
-    DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&offset).date_naive())
-}
-
-/// 当前 UTC+8 日期（与数据 / 状态栏日期口径一致）。
-pub fn today_utc8() -> chrono::NaiveDate {
-    (chrono::Utc::now() + chrono::Duration::hours(8)).date_naive()
-}
-
 /// 按日期范围（UTC+8 日期，含端点）过滤 K 线；端点为 None 表示不限制。
 /// 范围内无数据时返回空集，图表显示空态提示。
 pub fn filter_by_date_range(
     candles: std::sync::Arc<Vec<Candle>>,
-    from: Option<chrono::NaiveDate>,
-    to: Option<chrono::NaiveDate>,
+    from: Option<Date>,
+    to: Option<Date>,
 ) -> std::sync::Arc<Vec<Candle>> {
     if from.is_none() && to.is_none() {
         return candles;
@@ -626,14 +602,6 @@ pub fn filter_by_date_range(
             .cloned()
             .collect(),
     )
-}
-
-/// 当前 Unix 时间戳（秒）；行情时间解析与格式化由 chrono 负责。
-pub fn now_ts() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -764,7 +732,11 @@ mod tests {
 
     #[test]
     fn date_filter_reuses_arc_when_range_covers_all_data() {
-        let timestamp = |value| DateTime::parse_from_rfc3339(value).unwrap().timestamp();
+        let timestamp = |value| {
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                .unwrap()
+                .unix_timestamp()
+        };
         let first = Candle {
             time: timestamp("2024-06-03T09:30:00+08:00"),
             open: 10.0,
