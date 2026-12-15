@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use egui::{Rect, Vec2};
 
-use crate::charts::grid_chart::Interaction;
+use crate::charts::drawing::Interaction;
 use crate::theme::palette as pal;
 
 use super::super::draw::{AXIS_COL_H, PfMode, VOL_PANE_H, draw_pf};
@@ -31,7 +31,7 @@ fn volume_cells_and_selection_are_clipped_above_volume_pane() {
     });
     let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
     let pane_top = rect.max.y - AXIS_COL_H - VOL_PANE_H;
-    let mut pf = crate::state::PfState {
+    let mut pf = PfState {
         box_value: 1.0,
         data_id: Some(1),
         scroll_to_latest: false,

@@ -7,7 +7,7 @@ use egui::{
 };
 
 use crate::app::ChartHubApp;
-use crate::charts::grid_chart::Interaction;
+use crate::charts::drawing::Interaction;
 use crate::charts::point_figure::REVERSAL_CHOICES;
 use crate::model::market::{ChartType, SourceId, fmt_price};
 use crate::model::timestamp::{TsFormat, fmt_ts};
@@ -125,7 +125,7 @@ fn tab_bar(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                                     p.rect_stroke(
                                         rect,
                                         CornerRadius::same(3),
-                                        crate::charts::grid_chart::stroke(
+                                        crate::theme::stroke(
                                             1.0,
                                             if selected {
                                                 pal::ACCENT_DIM

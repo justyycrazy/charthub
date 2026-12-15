@@ -43,7 +43,7 @@ pub fn show(app: &mut ChartHubApp, ctx: &egui::Context) {
                 p.rect_stroke(
                     modal,
                     CornerRadius::same(6),
-                    crate::charts::grid_chart::stroke(1.0, pal::BORDER2),
+                    crate::theme::stroke(1.0, pal::BORDER2),
                     egui::StrokeKind::Middle,
                 );
 
@@ -60,14 +60,14 @@ pub fn show(app: &mut ChartHubApp, ctx: &egui::Context) {
                         pos2(modal.min.x, modal.min.y + 44.0 - 0.5),
                         pos2(modal.max.x, modal.min.y + 44.0 - 0.5),
                     ],
-                    crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+                    crate::theme::stroke(1.0, pal::BORDER),
                 );
                 p.line_segment(
                     [
                         pos2(modal.min.x, modal.max.y - 52.0 - 0.5),
                         pos2(modal.max.x, modal.max.y - 52.0 - 0.5),
                     ],
-                    crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+                    crate::theme::stroke(1.0, pal::BORDER),
                 );
             }
 
@@ -124,7 +124,7 @@ pub fn show(app: &mut ChartHubApp, ctx: &egui::Context) {
             footer_ui.add_space(16.0);
             let done = egui::Button::new(RichText::new("完成").size(12.5).color(Color32::WHITE))
                 .fill(pal::ACCENT_DIM)
-                .stroke(crate::charts::grid_chart::stroke(1.0, pal::ACCENT))
+                .stroke(crate::theme::stroke(1.0, pal::ACCENT))
                 .min_size(vec2(96.0, 28.0))
                 .corner_radius(CornerRadius::same(3));
             if footer_ui.add(done).clicked() {
@@ -146,7 +146,7 @@ fn settings_body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
             let label = if testing { "测试中…" } else { "测试" };
             let test_btn = egui::Button::new(RichText::new(label).size(12.0).color(Color32::WHITE))
                 .fill(pal::ACCENT_DIM)
-                .stroke(crate::charts::grid_chart::stroke(1.0, pal::ACCENT))
+                .stroke(crate::theme::stroke(1.0, pal::ACCENT))
                 .min_size(vec2(64.0, 26.0))
                 .corner_radius(CornerRadius::same(3));
             if ui.add_enabled(!testing, test_btn).clicked() {
@@ -173,7 +173,7 @@ fn settings_body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
             let validate_btn =
                 egui::Button::new(RichText::new(label).size(12.0).color(Color32::WHITE))
                     .fill(pal::ACCENT_DIM)
-                    .stroke(crate::charts::grid_chart::stroke(1.0, pal::ACCENT))
+                    .stroke(crate::theme::stroke(1.0, pal::ACCENT))
                     .min_size(vec2(64.0, 26.0))
                     .corner_radius(CornerRadius::same(3));
             if ui.add_enabled(can_validate, validate_btn).clicked() {
@@ -238,7 +238,7 @@ fn persist_numeric_setting(app: &mut ChartHubApp, response: &egui::Response) {
 /// 分节卡片：边框方框 + 内嵌节标题 + 内容。
 fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) {
     egui::Frame::NONE
-        .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER))
+        .stroke(crate::theme::stroke(1.0, pal::BORDER))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .corner_radius(CornerRadius::same(3))
         .show(ui, |ui| {

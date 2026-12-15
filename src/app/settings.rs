@@ -3,18 +3,10 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::app::market::send_back;
-use crate::app::{ChartHubApp, TapeHubStatus};
+use crate::app::{ChartHubApp, ConfigFile, TapeHubStatus, send_back};
 use crate::data::tapehub_http::TapeHubHttpClient;
 use crate::model::settings;
 use crate::state::ToastKind;
-
-/// 正在写入的是哪一类配置文件。
-#[derive(Clone, Copy)]
-pub(crate) enum ConfigFile {
-    Settings,
-    Favorites,
-}
 
 /// `/health` 探测的触发情境。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

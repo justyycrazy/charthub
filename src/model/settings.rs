@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::timestamp::{TsFormat, fmt_ts, now_ts};
+use crate::model::config::{ExistingFile, Loaded, write_config_file};
 
 /// 全局设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,37 +69,6 @@ impl Settings {
     }
 }
 
-/// 配置文件（设置、收藏）的加载结果。
-#[derive(Debug)]
-pub struct Loaded<T> {
-    pub value: T,
-    /// 启动提示；文件不存在或加载成功时为 `None`。
-    pub note: Option<String>,
-    /// 文件存在但没被成功加载（读取失败、JSON 损坏或版本不支持）。
-    /// 该文件下一次写入前要先把原文件改名备份，见 `write_config_file`。
-    pub backup_pending: bool,
-}
-
-impl<T> Loaded<T> {
-    /// 加载成功，或文件不存在而使用默认值：没有需要备份的原文件。
-    pub(crate) fn new(value: T) -> Self {
-        Self {
-            value,
-            note: None,
-            backup_pending: false,
-        }
-    }
-
-    /// 回退默认值并提示；原文件还在，标记为待备份。
-    pub(crate) fn recovered(value: T, note: String) -> Self {
-        Self {
-            value,
-            note: Some(note),
-            backup_pending: true,
-        }
-    }
-}
-
 /// 加载设置；文件不存在返回默认值；损坏或读取失败返回默认值与提示信息。
 pub fn load(path: Option<&Path>) -> Loaded<Settings> {
     let Some(path) = path else {
@@ -135,26 +104,6 @@ pub fn load(path: Option<&Path>) -> Loaded<Settings> {
     }
 }
 
-/// 写入配置文件时如何处理 `path` 上已有的文件。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExistingFile {
-    /// 先把原文件改名为备份再写入：用于启动时没能加载的文件，避免覆盖用户内容。
-    Backup,
-    /// 直接覆盖。
-    Overwrite,
-}
-
-impl From<bool> for ExistingFile {
-    /// `true` 对应 `Loaded::backup_pending`：有待备份的原文件。
-    fn from(backup_pending: bool) -> Self {
-        if backup_pending {
-            Self::Backup
-        } else {
-            Self::Overwrite
-        }
-    }
-}
-
 /// 保存设置（原子写入：先写临时文件再替换）；`existing` 的含义见 `write_config_file`。
 /// 返回本次生成的备份路径，没有备份时为 `None`。
 pub fn save(
@@ -167,74 +116,6 @@ pub fn save(
     };
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     write_config_file(path, &text, existing)
-}
-
-/// 写入配置文件：先写临时文件，需要时把原文件改名备份，最后把临时文件 rename 到位。
-///
-/// `existing` 为 [`ExistingFile::Backup`] 且 `path` 上已有文件时，先把原文件改名为
-/// 一个空闲的备份名（`X.<时间戳>.bak`，已有的备份不会被覆盖）。返回本次生成的
-/// 备份路径，没有备份时为 `None`。备份失败时原文件和目标文件都保持原样，由调用方
-/// 下次重试；最后一步失败时原文件已在备份路径，错误信息里会带上它。
-pub fn write_config_file(
-    path: &Path,
-    text: &str,
-    existing: ExistingFile,
-) -> Result<Option<PathBuf>, String> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    let backup_path = if existing == ExistingFile::Backup {
-        backup_existing(path)?
-    } else {
-        None
-    };
-    std::fs::rename(&tmp, path).map_err(|e| match &backup_path {
-        Some(backup) => format!("写入新文件失败（{e}）；原文件已备份到 {}", backup.display()),
-        None => e.to_string(),
-    })?;
-    Ok(backup_path)
-}
-
-/// 把 `path` 上现有的文件改名到第一个空闲的备份名；`path` 不存在时不做任何事。
-fn backup_existing(path: &Path) -> Result<Option<PathBuf>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let target = free_backup_path(path, &backup_stamp(now_ts()));
-    std::fs::rename(path, &target).map_err(|e| {
-        format!(
-            "备份原文件失败（{} → {}）：{e}",
-            path.display(),
-            target.display()
-        )
-    })?;
-    Ok(Some(target))
-}
-
-/// 备份文件名里的时间戳：UTC+8 的 `YYYYMMDDHHmmss`（14 位数字），与应用其余时间的
-/// 显示时区一致；定宽，按文件名排序即按时间排序。
-fn backup_stamp(at: i64) -> String {
-    fmt_ts(at, TsFormat::Compact)
-}
-
-/// 第一个不存在的备份路径：`X.<时间戳>.bak`；同一秒的备份已存在时追加序号
-/// （`X.<时间戳>.1.bak`、`X.<时间戳>.2.bak`…），已有的备份不会被覆盖。
-fn free_backup_path(path: &Path, stamp: &str) -> PathBuf {
-    let file_name = path.file_name().unwrap_or_default().to_os_string();
-    let mut index = 0u32;
-    loop {
-        let mut candidate = file_name.clone();
-        candidate.push(".");
-        candidate.push(stamp);
-        if index > 0 {
-            candidate.push(format!(".{index}"));
-        }
-        candidate.push(".bak");
-        let candidate = path.with_file_name(candidate);
-        if !candidate.exists() {
-            return candidate;
-        }
-        index += 1;
-    }
 }
 
 #[cfg(test)]
@@ -515,58 +396,6 @@ mod tests {
         assert!(backup.is_none(), "文件原本不存在，正常保存也不生成备份");
         assert_eq!(entry_names(&directory), vec!["settings.json"]);
 
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn backup_stamp_is_utc8_and_fixed_width() {
-        // 2026-01-01 00:00:00（UTC+8）：与应用其余时间一样按 UTC+8，不随系统时区变化。
-        assert_eq!(backup_stamp(1_767_196_800), "20260101000000");
-    }
-
-    #[test]
-    fn same_second_backups_are_numbered_and_never_overwritten() {
-        let directory = scratch_dir("backup_names");
-        let path = directory.join("settings.json");
-        let stamp = "20260101000000";
-        assert_eq!(
-            free_backup_path(&path, stamp),
-            directory.join("settings.json.20260101000000.bak")
-        );
-
-        std::fs::write(directory.join("settings.json.20260101000000.bak"), "older").unwrap();
-        assert_eq!(
-            free_backup_path(&path, stamp),
-            directory.join("settings.json.20260101000000.1.bak"),
-            "同一秒已有备份时追加序号"
-        );
-        std::fs::write(
-            directory.join("settings.json.20260101000000.1.bak"),
-            "newer",
-        )
-        .unwrap();
-        assert_eq!(
-            free_backup_path(&path, stamp),
-            directory.join("settings.json.20260101000000.2.bak")
-        );
-
-        // 实际保存：新备份另有名字，已有两份备份的内容不变。
-        std::fs::write(&path, CORRUPT_SETTINGS).unwrap();
-        let backup = save(Some(&path), &Settings::default(), ExistingFile::Backup)
-            .unwrap()
-            .expect("原文件存在时应生成备份");
-        assert_eq!(
-            std::fs::read_to_string(directory.join("settings.json.20260101000000.bak")).unwrap(),
-            "older",
-            "已有备份不得被覆盖"
-        );
-        assert_eq!(
-            std::fs::read_to_string(directory.join("settings.json.20260101000000.1.bak")).unwrap(),
-            "newer",
-            "已有备份不得被覆盖"
-        );
-        assert_eq!(std::fs::read(&backup).unwrap(), CORRUPT_SETTINGS.as_bytes());
-        assert_eq!(backup_names(&directory, "settings.json").len(), 3);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

@@ -84,7 +84,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         .collect();
 
     egui::Frame::NONE
-        .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER))
+        .stroke(crate::theme::stroke(1.0, pal::BORDER))
         .inner_margin(Margin::same(8))
         .corner_radius(CornerRadius::same(3))
         .show(ui, |ui| {
@@ -148,7 +148,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
 fn interval_pill(ui: &mut egui::Ui, label: &str) {
     egui::Frame::NONE
         .fill(pal::ACCENT_BG)
-        .stroke(crate::charts::grid_chart::stroke(1.0, pal::ACCENT_DIM))
+        .stroke(crate::theme::stroke(1.0, pal::ACCENT_DIM))
         .inner_margin(Margin::symmetric(6, 2))
         .corner_radius(CornerRadius::same(8))
         .show(ui, |ui| {
@@ -163,7 +163,7 @@ fn interval_pill(ui: &mut egui::Ui, label: &str) {
 fn tool_open(ui: &mut egui::Ui) -> egui::Response {
     let button = egui::Button::new(RichText::new("打开").size(11.0).color(pal::TEXT))
         .fill(Color32::TRANSPARENT)
-        .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER2))
+        .stroke(crate::theme::stroke(1.0, pal::BORDER2))
         .min_size(vec2(42.0, 22.0))
         .corner_radius(CornerRadius::same(3));
     ui.add(button).on_hover_text("切换到图表分析并发起查询")

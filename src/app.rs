@@ -1,17 +1,17 @@
-//! 应用编排：状态流转、真实行情后台任务、标签页、收藏、设置、CSV 与 Toast。
+//! 应用编排：状态流转、真实行情后台任务、标签页、收藏、设置、本地文件与 Toast。
 //!
 //! - 草稿（DraftConfig）与已应用配置（AppliedChart）严格分离；
-//! - 网络、文件对话框与 CSV 导入全部在后台线程执行，通过 channel 送回 UI 线程；
+//! - 网络、文件对话框与本地文件导入全部在后台线程执行，通过 channel 送回 UI 线程；
 //! - 点数列结果按（数据代次 + 箱格 + 反转 + 精度）缓存，最多保留 16 项 LRU；
 //! - 行情与品种任务的活动及退出中工作线程共享 8 个物理槽位，其余按 FIFO 排队；
 //! - OHLCV 缓冲区按 Arc 去重，预算为 512 MiB，超限保留旧图。
 //!
-//! 按职责分文件：[`market`]（行情与品种请求）、[`csv`]（本地导入）、
+//! 按职责分文件：[`market`]（行情与品种请求）、[`local_import`]（本地导入）、
 //! [`favorites`]（收藏）、[`settings`]（设置与连接探测）。`ChartHubApp` 的方法
 //! 分布在这些文件的 `impl` 块里。
 
-mod csv;
 mod favorites;
+mod local_import;
 mod market;
 mod settings;
 
@@ -22,27 +22,27 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::charts::point_figure::{
-    PfError, PointFigureParams, PointFigureResult, compute_point_figure,
+    PfError, PfKey, PointFigureParams, PointFigureResult, compute_point_figure,
 };
 use crate::model::favorite::FavoriteStore;
 use crate::model::market::{ChartType, InstrumentRef};
 // 子模块 `settings` 占用了这个名字，模型模块用别名。
 use crate::model::settings::{self as model_settings, Settings};
-use crate::state::{DraftConfig, MAX_TABS, PfKey, Tab, Toast, ToastKind};
+use crate::state::{DraftConfig, MAX_TABS, Tab, Toast, ToastKind};
 use crate::ui::{
     chart_config, favorites as favorites_ui, navigation, settings_dialog, widgets, workspace,
 };
 
 // 对外路径保持 `crate::app::X` 不变（ui 模块与测试这样引用）。
-pub use csv::CsvImportTask;
-#[cfg(test)]
-pub use csv::DialogOutcome;
 pub(crate) use favorites::load_favorites;
+#[cfg(test)]
+pub use local_import::LocalImportOutcome;
+pub use local_import::LocalImportTask;
 pub(crate) use market::{NetworkJob, RunningMarket, RunningResolve};
 // 仅测试直接构造排队中的任务。
 #[cfg(test)]
 pub(crate) use market::{MAX_NETWORK_TASKS, PendingMarket, PendingResolve};
-pub(crate) use settings::{ConfigFile, Probe};
+pub(crate) use settings::Probe;
 
 /// 左侧导航当前模式（设置不属于面板模式，是模态窗口）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +51,29 @@ pub enum NavMode {
     Favorites,
 }
 
+/// 正在写入的是哪一类配置文件。
+#[derive(Clone, Copy)]
+pub(crate) enum ConfigFile {
+    Settings,
+    Favorites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Feedback {
+    Toast,
+    Quiet,
+}
+
+/// 把后台线程的结果送回 UI 线程。发送失败只可能是请求已取消、接收端已丢弃，
+/// 这时没有需要重绘的一方。
+pub(crate) fn send_back<T>(tx: mpsc::SyncSender<T>, value: T, ctx: &egui::Context) {
+    if tx.send(value).is_ok() {
+        ctx.request_repaint();
+    }
+}
+
 /// 本地数据导入格式（定义与分发逻辑在数据层，此处再导出保持引用路径不变）。
-pub use crate::data::csv_io::ImportFormat;
+pub use crate::data::local_import::ImportFormat;
 
 /// TapeHub 数据通道列表（单选，默认 auto；auto 下方有分隔符与其他值隔离）。
 pub const TAPEHUB_FEEDS: [&str; 11] = [
@@ -122,8 +143,8 @@ pub struct ChartHubApp {
     pub pf_cache: HashMap<PfKey, Arc<PointFigureResult>>,
     pf_cache_order: VecDeque<PfKey>,
     pub last_pf_error: Option<String>,
-    pub dialog: Option<CsvImportTask>,
-    next_csv_request_id: u64,
+    pub dialog: Option<LocalImportTask>,
+    next_local_import_request_id: u64,
     market_tasks: HashMap<u64, RunningMarket>,
     next_market_request_id: u64,
     instrument_tasks: HashMap<u64, RunningResolve>,
@@ -169,7 +190,7 @@ fn add_tab_data_usage(
     if let Some(applied) = &tab.applied {
         add_data_usage(usage, &applied.data);
     }
-    if let Some(pending) = &tab.draft.pending_csv {
+    if let Some(pending) = &tab.draft.local_import {
         add_data_usage(usage, &pending.candles);
     }
 }
@@ -230,7 +251,7 @@ impl ChartHubApp {
             pf_cache_order: VecDeque::new(),
             last_pf_error: None,
             dialog: None,
-            next_csv_request_id: 1,
+            next_local_import_request_id: 1,
             market_tasks: HashMap::new(),
             next_market_request_id: 1,
             instrument_tasks: HashMap::new(),
@@ -253,6 +274,16 @@ impl ChartHubApp {
         }
         app.start_tapehub_probe(Probe::Reconnect);
         app
+    }
+
+    /// 确认当前标签的草稿：本地文件直接应用，TapeHub 则发起行情请求。
+    pub fn apply_config(&mut self) -> Result<(), String> {
+        let tab_id = self.tabs[self.active].id;
+        let draft = self.tabs[self.active].draft.clone();
+        match draft.local_import.as_ref() {
+            Some(imported) => self.apply_local_import(tab_id, &draft, imported, Feedback::Toast),
+            None => self.start_market_fetch(draft, Feedback::Toast),
+        }
     }
 
     fn bootstrap_tabs(&mut self) {
@@ -443,6 +474,29 @@ impl ChartHubApp {
             self.active = self.tabs.len() - 1;
         } else if index < self.active {
             self.active -= 1;
+        }
+    }
+
+    /// 配置文件写入成功的收尾：解除待备份状态；这次真的做了备份时，提示旧数据去了哪里。
+    /// 写入失败时不走到这里，待备份状态和（设置的）签名保持不变，下一次保存会重试。
+    pub(super) fn config_file_written(&mut self, backup: Option<PathBuf>, file: ConfigFile) {
+        match file {
+            ConfigFile::Settings => self.settings_backup_pending = false,
+            ConfigFile::Favorites => self.favorites_backup_pending = false,
+        }
+        if let Some(backup) = backup {
+            let (title, what) = match file {
+                ConfigFile::Settings => ("原设置已备份", "设置文件"),
+                ConfigFile::Favorites => ("原收藏已备份", "收藏文件"),
+            };
+            self.push_toast(
+                ToastKind::Info,
+                title,
+                Some(format!(
+                    "启动时未能加载的{what}已改名保存到 {}",
+                    backup.display()
+                )),
+            );
         }
     }
 

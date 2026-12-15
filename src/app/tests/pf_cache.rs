@@ -27,9 +27,9 @@ fn pf_result() -> Arc<PointFigureResult> {
 fn data_ids_distinguish_same_length_datasets() {
     let mut app = test_app();
     let mut first = DraftConfig::new();
-    first.pending_csv = Some(pending_csv("FIRST"));
+    first.local_import = Some(local_import("FIRST"));
     let mut second = DraftConfig::new();
-    second.pending_csv = Some(pending_csv("SECOND"));
+    second.local_import = Some(local_import("SECOND"));
 
     apply_local_draft(&mut app, 1, &first);
     let first_id = app.tabs[0].applied.as_ref().unwrap().data_id;
@@ -45,7 +45,7 @@ fn data_ids_distinguish_same_length_datasets() {
 #[test]
 fn pf_failures_are_cached_until_parameter_identity_changes() {
     let mut app = test_app();
-    let mut pending = pending_csv("TOO-MANY-ROWS");
+    let mut pending = local_import("TOO-MANY-ROWS");
     let valid = Arc::get_mut(&mut pending.candles).unwrap()[0];
     Arc::get_mut(&mut pending.candles)
         .unwrap()
@@ -56,7 +56,7 @@ fn pf_failures_are_cached_until_parameter_identity_changes() {
         });
     let mut draft = DraftConfig::new();
     draft.chart_type = ChartType::PointFigure;
-    draft.pending_csv = Some(pending);
+    draft.local_import = Some(pending);
     apply_local_draft(&mut app, 1, &draft);
     app.tabs[0].pf.box_value = 1.0;
     let data_id = app.tabs[0].applied.as_ref().unwrap().data_id;
@@ -85,11 +85,11 @@ fn pf_failures_are_cached_until_parameter_identity_changes() {
 #[test]
 fn volume_number_rejects_missing_volume_even_with_cached_columns() {
     let mut app = test_app();
-    let mut pending = pending_csv("NO-VOLUME");
+    let mut pending = local_import("NO-VOLUME");
     Arc::get_mut(&mut pending.candles).unwrap()[0].volume = None;
     let mut draft = DraftConfig::new();
     draft.chart_type = ChartType::PointFigure;
-    draft.pending_csv = Some(pending);
+    draft.local_import = Some(pending);
     apply_local_draft(&mut app, 1, &draft);
     assert!(!app.tabs[0].applied.as_ref().unwrap().volume_complete);
 

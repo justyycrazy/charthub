@@ -4,18 +4,16 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::app::{ChartHubApp, MAX_OHLCV_BYTES, TapeHubStatus};
+use crate::app::{ChartHubApp, Feedback, MAX_OHLCV_BYTES, TapeHubStatus, send_back};
+use crate::charts::candle::CandleView;
 use crate::charts::point_figure::validate_volume_number_data;
 use crate::data::tapehub_http::{
     BarsRequest, InstrumentCandidate, TapeHubBars, TapeHubError, TapeHubHttpClient,
     build_bars_request, parse_rfc3339,
 };
-use crate::model::market::{InstrumentRef, SourceId, TimePrecision};
+use crate::model::market::{AssetType, InstrumentRef, MarketSegment, SourceId, TimePrecision};
 use crate::model::timestamp::now_ts;
-use crate::state::{
-    AppliedChart, CandleView, ConfirmedSelection, DraftConfig, PendingCsv, ToastKind,
-    infer_precision,
-};
+use crate::state::{AppliedChart, ConfirmedSelection, DraftConfig, ToastKind, infer_precision};
 
 /// 活动与退出中的工作线程共享的物理槽位数。
 pub(crate) const MAX_NETWORK_TASKS: usize = 8;
@@ -29,12 +27,6 @@ pub(crate) fn status_after_error(error: &TapeHubError) -> Option<TapeHubStatus> 
         // 服务端返回了业务错误或数据错误，说明服务可达。
         _ => Some(TapeHubStatus::Online),
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Feedback {
-    Toast,
-    Quiet,
 }
 
 pub(crate) struct PendingMarket {
@@ -99,14 +91,6 @@ impl NetworkJob {
     }
 }
 
-/// 把后台线程的结果送回 UI 线程。发送失败只可能是请求已取消、接收端已丢弃，
-/// 这时没有需要重绘的一方。
-pub(crate) fn send_back<T>(tx: mpsc::SyncSender<T>, value: T, ctx: &egui::Context) {
-    if tx.send(value).is_ok() {
-        ctx.request_repaint();
-    }
-}
-
 /// 启动行情请求的工作线程。每个 channel 只承载一条结果：容量 1，工作线程不会阻塞。
 fn spawn_market(
     job: PendingMarket,
@@ -156,82 +140,6 @@ fn spawn_resolve(
 }
 
 impl ChartHubApp {
-    // ------------------------------------------------------------------
-    // 配置应用（草稿 → 已应用）
-    // ------------------------------------------------------------------
-
-    /// 确认当前标签的草稿：本地文件直接应用，TapeHub 则发起行情请求。
-    pub fn apply_config(&mut self) -> Result<(), String> {
-        let tab_id = self.tabs[self.active].id;
-        let draft = self.tabs[self.active].draft.clone();
-        match draft.pending_csv.as_ref() {
-            Some(csv) => self.apply_csv_config(tab_id, &draft, csv, Feedback::Toast),
-            None => self.start_market_fetch(draft, Feedback::Toast),
-        }
-    }
-
-    pub(super) fn apply_csv_config(
-        &mut self,
-        tab_id: u64,
-        draft: &DraftConfig,
-        csv: &PendingCsv,
-        feedback: Feedback,
-    ) -> Result<(), String> {
-        let Some(tab_index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
-            return Err("目标标签已关闭".to_owned());
-        };
-        let data = crate::model::market::filter_by_date_range(
-            csv.candles.clone(),
-            draft.date_from,
-            draft.date_to,
-        );
-        if self.would_exceed_data_budget(tab_id, &data) {
-            return Err(format!(
-                "本地 OHLCV 数据超过 {} MiB 预算，请关闭其他标签或选择较小文件",
-                MAX_OHLCV_BYTES / (1024 * 1024)
-            ));
-        }
-        let precision = infer_precision(csv.candles.as_ref());
-        let volume_complete = data.is_empty() || validate_volume_number_data(&data).is_ok();
-        let data_id = self.allocate_data_id();
-        let applied = AppliedChart {
-            source: SourceId::LocalCsv,
-            provider: "Local".to_owned(),
-            requested_provider: None,
-            asset_type: draft.asset_type,
-            display_code: csv.code.clone(),
-            name: csv.name.clone().unwrap_or_else(|| csv.filename.clone()),
-            segment: draft.segment,
-            exchange: draft.exchange,
-            chart_type: draft.chart_type,
-            interval: csv.interval,
-            date_from: draft.date_from,
-            date_to: draft.date_to,
-            precision,
-            data_id,
-            data,
-            volume_complete,
-            time_precision: csv.time_precision,
-            csv_file: Some(csv.filename.clone()),
-            loaded_at: now_ts(),
-            data_notice: None,
-        };
-        self.cancel_tab_network_jobs(tab_id);
-        self.instrument_results.remove(&tab_id);
-        let tab = &mut self.tabs[tab_index];
-        tab.market_request = None;
-        tab.instrument_request = None;
-        tab.csv_request = None;
-        tab.applied = Some(applied);
-        tab.candle = CandleView::default();
-        tab.pf.data_id = None;
-        tab.pf.scroll_to_latest = true;
-        if feedback == Feedback::Toast {
-            self.push_toast(ToastKind::Success, "已应用配置并绘图", None);
-        }
-        Ok(())
-    }
-
     pub(super) fn active_network_tasks(&self) -> usize {
         self.market_tasks.len() + self.instrument_tasks.len() + self.retiring_network_workers.len()
     }
@@ -347,7 +255,7 @@ impl ChartHubApp {
                 return Err(message);
             }
         };
-        self.tabs[self.active].csv_request = None;
+        self.tabs[self.active].local_import_request = None;
         let request_id = self.next_market_request_id;
         self.next_market_request_id = self.next_market_request_id.wrapping_add(1);
         let job = PendingMarket {
@@ -425,7 +333,7 @@ impl ChartHubApp {
                 self.tapehub_status = TapeHubStatus::Online;
                 let draft = job.draft;
                 let chart_type = self.tabs[tab_index].draft.chart_type;
-                let requested_provider = job.request.provider;
+                let requested_feed = job.request.provider;
                 let provider = if result.variant.is_empty() || result.variant == result.provider {
                     result.provider.clone()
                 } else {
@@ -458,7 +366,7 @@ impl ChartHubApp {
                 let applied = AppliedChart {
                     source: SourceId::TapeHub,
                     provider: provider.clone(),
-                    requested_provider: Some(requested_provider),
+                    requested_feed: Some(requested_feed),
                     asset_type: draft.asset_type,
                     display_code: result.instrument.clone(),
                     name: result.instrument,
@@ -473,7 +381,7 @@ impl ChartHubApp {
                     data,
                     volume_complete,
                     time_precision: TimePrecision::DateTime,
-                    csv_file: None,
+                    local_filename: None,
                     loaded_at,
                     data_notice: if notices.is_empty() {
                         None
@@ -551,6 +459,23 @@ impl ChartHubApp {
         let job = PendingResolve { request_id, query };
         self.tabs[self.active].instrument_request = Some(request_id);
         self.dispatch_network_job(NetworkJob::Resolve { tab_id, job });
+    }
+
+    /// 切换资产保留代码，只重置下级选择；无分段的资产直接使用 GLOBAL。
+    pub fn select_data_asset(&mut self, asset: AssetType) {
+        self.tabs[self.active].draft.select_asset(asset);
+        self.clear_instrument_candidates();
+    }
+
+    /// 选择市场分段后，交易所仍需用户显式选择。
+    pub fn select_segment(&mut self, segment: MarketSegment) {
+        let tab = &mut self.tabs[self.active];
+        if tab.draft.segment == Some(segment) {
+            return;
+        }
+        tab.draft.segment = Some(segment);
+        tab.draft.exchange = None;
+        self.clear_instrument_candidates();
     }
 
     pub fn apply_instrument_selection(&mut self, selection: InstrumentRef) {

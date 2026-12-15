@@ -1,11 +1,9 @@
 //! 收藏：按完整 TapeHub 查询配置收藏、恢复与持久化。
 
-use std::path::PathBuf;
-
 use crate::app::{ChartHubApp, ConfigFile, NavMode, TAPEHUB_FEEDS};
+use crate::model::config::{Loaded, write_config_file};
 use crate::model::favorite::{FavoriteItem, FavoriteStore};
-use crate::model::market::{AssetType, MarketSegment, SourceId};
-use crate::model::settings::{self, Loaded};
+use crate::model::market::SourceId;
 use crate::model::timestamp::fmt_date;
 use crate::state::{DEFAULT_TAPEHUB_FEED, DraftConfig, ToastKind};
 
@@ -64,7 +62,7 @@ impl ChartHubApp {
             instrument: applied.display_code.clone(),
             provider: applied.provider.clone(),
             feed: applied
-                .requested_provider
+                .requested_feed
                 .clone()
                 .unwrap_or_else(|| DEFAULT_TAPEHUB_FEED.to_owned()),
             asset,
@@ -88,23 +86,6 @@ impl ChartHubApp {
         self.favorites.remove(fav);
         self.persist_favorites();
         self.push_toast(ToastKind::Info, "已删除收藏", Some(describe));
-    }
-
-    /// 切换资产保留代码，只重置下级选择；无分段的资产直接使用 GLOBAL。
-    pub fn select_data_asset(&mut self, asset: AssetType) {
-        self.tabs[self.active].draft.select_asset(asset);
-        self.clear_instrument_candidates();
-    }
-
-    /// 选择市场分段后，交易所仍需用户显式选择。
-    pub fn select_segment(&mut self, segment: MarketSegment) {
-        let tab = &mut self.tabs[self.active];
-        if tab.draft.segment == Some(segment) {
-            return;
-        }
-        tab.draft.segment = Some(segment);
-        tab.draft.exchange = None;
-        self.clear_instrument_candidates();
     }
 
     pub(super) fn favorite_feed(fav: &FavoriteItem) -> Result<&'static str, String> {
@@ -153,7 +134,7 @@ impl ChartHubApp {
         tab.draft = draft;
         tab.market_request = None;
         tab.instrument_request = None;
-        tab.csv_request = None;
+        tab.local_import_request = None;
         self.nav = NavMode::Charts;
         self.panel_collapsed = false;
         let _ = self.apply_config();
@@ -165,35 +146,10 @@ impl ChartHubApp {
         };
         let result = serde_json::to_string_pretty(&self.favorites)
             .map_err(|e| e.to_string())
-            .and_then(|text| {
-                settings::write_config_file(&path, &text, self.favorites_backup_pending.into())
-            });
+            .and_then(|text| write_config_file(&path, &text, self.favorites_backup_pending.into()));
         match result {
             Ok(backup) => self.config_file_written(backup, ConfigFile::Favorites),
             Err(e) => self.push_toast(ToastKind::Error, "收藏保存失败", Some(e)),
-        }
-    }
-
-    /// 配置文件写入成功的收尾：解除待备份状态；这次真的做了备份时，提示旧数据去了哪里。
-    /// 写入失败时不走到这里，待备份状态和（设置的）签名保持不变，下一次保存会重试。
-    pub(super) fn config_file_written(&mut self, backup: Option<PathBuf>, file: ConfigFile) {
-        match file {
-            ConfigFile::Settings => self.settings_backup_pending = false,
-            ConfigFile::Favorites => self.favorites_backup_pending = false,
-        }
-        if let Some(backup) = backup {
-            let (title, what) = match file {
-                ConfigFile::Settings => ("原设置已备份", "设置文件"),
-                ConfigFile::Favorites => ("原收藏已备份", "收藏文件"),
-            };
-            self.push_toast(
-                ToastKind::Info,
-                title,
-                Some(format!(
-                    "启动时未能加载的{what}已改名保存到 {}",
-                    backup.display()
-                )),
-            );
         }
     }
 }

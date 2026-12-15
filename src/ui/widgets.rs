@@ -32,7 +32,7 @@ const ICON_HALF: f32 = 7.0;
 
 /// 用基础图元绘制图标。
 pub fn paint_icon(p: &egui::Painter, center: egui::Pos2, icon: Icon, color: Color32) {
-    let stroke = crate::charts::grid_chart::stroke(1.5, color);
+    let stroke = crate::theme::stroke(1.5, color);
     let half = ICON_HALF;
     match icon {
         Icon::Chart => {
@@ -42,7 +42,7 @@ pub fn paint_icon(p: &egui::Painter, center: egui::Pos2, icon: Icon, color: Colo
                 let x = center.x + dx;
                 p.line_segment(
                     [pos2(x, center.y - half), pos2(x, center.y + half)],
-                    crate::charts::grid_chart::stroke(1.2, color),
+                    crate::theme::stroke(1.2, color),
                 );
                 let body =
                     Rect::from_min_size(pos2(x - 2.0, center.y + offset - 3.0), vec2(4.0, 6.0));
@@ -89,10 +89,7 @@ pub fn paint_icon(p: &egui::Painter, center: egui::Pos2, icon: Icon, color: Colo
             }
             let mut outline = points.clone();
             outline.push(points[0]);
-            p.add(Shape::line(
-                outline,
-                crate::charts::grid_chart::stroke(1.0, pal::GOLD),
-            ));
+            p.add(Shape::line(outline, crate::theme::stroke(1.0, pal::GOLD)));
         }
         Icon::Gear => {
             p.circle_stroke(center, 4.6, stroke);
@@ -180,7 +177,7 @@ pub fn paint_icon(p: &egui::Painter, center: egui::Pos2, icon: Icon, color: Colo
                         pos2(center.x + dx, center.y),
                         pos2(center.x + dx, center.y + 3.5),
                     ],
-                    crate::charts::grid_chart::stroke(1.0, color),
+                    crate::theme::stroke(1.0, color),
                 );
             }
         }
@@ -287,7 +284,7 @@ fn paint_icon_button_ui(ui: &Ui, rect: Rect, resp: &egui::Response, icon: Icon, 
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(3),
-            crate::charts::grid_chart::stroke(1.0, pal::BORDER2),
+            crate::theme::stroke(1.0, pal::BORDER2),
             egui::StrokeKind::Middle,
         );
     }
@@ -329,7 +326,7 @@ pub fn tool_button(ui: &mut Ui, label: &str, selected: Selected, tooltip: &str) 
         } else {
             Color32::TRANSPARENT
         })
-        .stroke(crate::charts::grid_chart::stroke(
+        .stroke(crate::theme::stroke(
             1.0,
             if active { pal::ACCENT_DIM } else { pal::BORDER },
         ))
@@ -398,10 +395,7 @@ pub fn popup_menu_entry(ui: &mut Ui, label: &str, entry: MenuEntry) -> egui::Res
 /// 小标签胶囊。
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
     egui::Frame::NONE
-        .stroke(crate::charts::grid_chart::stroke(
-            1.0,
-            color.gamma_multiply(0.65),
-        ))
+        .stroke(crate::theme::stroke(1.0, color.gamma_multiply(0.65)))
         .inner_margin(Margin::symmetric(6, 2))
         .corner_radius(CornerRadius::same(3))
         .show(ui, |ui| {
@@ -442,7 +436,7 @@ pub fn draw_toasts(ctx: &egui::Context, toasts: &mut Vec<Toast>) {
                 };
                 egui::Frame::NONE
                     .fill(pal::PANEL)
-                    .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER2))
+                    .stroke(crate::theme::stroke(1.0, pal::BORDER2))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {

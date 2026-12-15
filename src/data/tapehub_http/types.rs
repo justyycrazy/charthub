@@ -12,6 +12,7 @@ pub(super) const PAGE_LIMIT: usize = 5000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarsRequest {
+    /// UI 所称的请求 feed；TapeHub 查询参数名为 `provider`。
     pub provider: String,
     pub asset_type: String,
     pub instrument: String,

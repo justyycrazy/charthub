@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, FontId, PointerButton, Rect, Sense, Vec2, pos2};
 
-use crate::charts::grid_chart::{Axis, Interaction};
+use crate::charts::drawing::{Axis, Interaction};
 use crate::model::market::{ChartType, fmt_price};
 use crate::theme::palette as pal;
 use crate::ui::widgets::MenuEntry;
 
 use super::measure::{PfSelection, measure_selection, selection_ends_match};
-use super::{MAX_PRICE_ROWS, PfDirection, PointFigureResult, level_price, volume_number};
+use super::{
+    MAX_PRICE_ROWS, PfDirection, PfSelParams, PfState, PointFigureResult, level_price,
+    volume_number,
+};
 
 // ===========================================================================
 // 固定格子绘制
@@ -57,7 +60,7 @@ pub fn draw_pf(
     rect: Rect,
     result: &Arc<PointFigureResult>,
     mode: PfMode,
-    pf: &mut crate::state::PfState,
+    pf: &mut PfState,
     precision: u32,
     interaction: Interaction,
 ) {
@@ -103,7 +106,7 @@ pub fn draw_pf(
     // ---- 交互：滚轮 / 中键拖平移、左键拖框选、方向键、Esc ----
     let resp = ui.allocate_rect(view, Sense::click_and_drag());
     // 选区 / 测量参数身份校验：数据或参数（格值 / 转向）变化即整体失效。
-    let params_now = (pf.box_value.to_bits(), pf.reversal, pf.data_id);
+    let params_now: PfSelParams = (pf.box_value.to_bits(), pf.reversal, pf.data_id);
     if pf.sel_params != Some(params_now) {
         pf.selection = None;
         pf.selection_ends = None;
@@ -298,7 +301,7 @@ pub fn draw_pf(
     // 网格属于点数图 / 量数图的固有呈现，始终绘制，且铺满整个视口：
     // 列 / 行范围不夹紧到内容边界，内容不足时网格向右 / 向下继续延伸
     // （量数图模式下纵向以副图上沿为界）。
-    let grid_stroke = crate::charts::grid_chart::stroke(1.0, pal::GRID);
+    let grid_stroke = crate::theme::stroke(1.0, pal::GRID);
     let gc0 = (((scroll.x - PAD_LEFT) / CELL_W).floor().max(0.0)) as usize;
     let gc1 = (((scroll.x + view.width() - PAD_LEFT) / CELL_W)
         .ceil()
@@ -373,7 +376,7 @@ pub fn draw_pf(
         grid_painter.rect_stroke(
             rect,
             CornerRadius::same(2),
-            crate::charts::grid_chart::stroke(1.0, pal::ACCENT),
+            crate::theme::stroke(1.0, pal::ACCENT),
             egui::StrokeKind::Middle,
         );
     }
@@ -412,7 +415,7 @@ pub fn draw_pf(
             if pane_h > 0.0 && y > view.max.y - pane_h {
                 continue;
             }
-            crate::charts::grid_chart::dashed_hline(&painter, view.min.x, view.max.x, y, color);
+            crate::charts::drawing::dashed_hline(&painter, view.min.x, view.max.x, y, color);
         }
         // 提示横幅（画布正中）：负价错误优先；越界按上涨小→大、下跌大→小排列。
         let rise = m.direction == PfDirection::Up;
@@ -439,7 +442,7 @@ pub fn draw_pf(
             painter_all.rect_stroke(
                 banner,
                 CornerRadius::same(3),
-                crate::charts::grid_chart::stroke(1.0, pal::UP),
+                crate::theme::stroke(1.0, pal::UP),
                 egui::StrokeKind::Middle,
             );
             painter_all.galley(
@@ -471,7 +474,7 @@ pub fn draw_pf(
             painter_all.rect_stroke(
                 banner,
                 CornerRadius::same(3),
-                crate::charts::grid_chart::stroke(1.0, pal::WARN),
+                crate::theme::stroke(1.0, pal::WARN),
                 egui::StrokeKind::Middle,
             );
             painter_all.galley(
@@ -487,7 +490,7 @@ pub fn draw_pf(
         let pane_top = view.max.y - pane_h;
         painter.line_segment(
             [pos2(view.min.x, pane_top), pos2(view.max.x, pane_top)],
-            crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+            crate::theme::stroke(1.0, pal::BORDER),
         );
         painter.text(
             pos2(view.min.x + 8.0, pane_top + 6.0),
@@ -514,7 +517,7 @@ pub fn draw_pf(
         }
         painter.line_segment(
             [pos2(view.min.x, baseline), pos2(view.max.x, baseline)],
-            crate::charts::grid_chart::stroke(1.0, pal::BORDER2),
+            crate::theme::stroke(1.0, pal::BORDER2),
         );
     }
 
@@ -588,7 +591,7 @@ pub fn draw_pf(
             painter_all.rect_stroke(
                 tag,
                 CornerRadius::same(2),
-                crate::charts::grid_chart::stroke(1.0, color),
+                crate::theme::stroke(1.0, color),
                 egui::StrokeKind::Middle,
             );
             painter_all.galley(
@@ -605,24 +608,24 @@ pub fn draw_pf(
             pos2(view.min.x - 0.5, rect.min.y),
             pos2(view.min.x - 0.5, rect.max.y),
         ],
-        crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+        crate::theme::stroke(1.0, pal::BORDER),
     );
     painter_all.line_segment(
         [
             pos2(view.min.x, col_axis_rect.min.y - 0.5),
             pos2(view.max.x, col_axis_rect.min.y - 0.5),
         ],
-        crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+        crate::theme::stroke(1.0, pal::BORDER),
     );
 
     // ---- 滚动条（可拖动 thumb / 点击轨道跳转）----
-    let hit = crate::charts::grid_chart::SCROLLBAR_HIT;
+    let hit = crate::charts::drawing::SCROLLBAR_HIT;
     if max_x > 0.0 {
         let track = Rect::from_min_max(
             pos2(view.min.x, view.max.y - hit),
             pos2(view.max.x, view.max.y),
         );
-        pf.scroll.x = crate::charts::grid_chart::draw_scrollbar(
+        pf.scroll.x = crate::charts::drawing::draw_scrollbar(
             ui,
             ui.scope_id().with("pf_hsb"),
             track,
@@ -637,7 +640,7 @@ pub fn draw_pf(
             pos2(view.max.x - hit, view.min.y),
             pos2(view.max.x, view.max.y),
         );
-        pf.scroll.y = crate::charts::grid_chart::draw_scrollbar(
+        pf.scroll.y = crate::charts::drawing::draw_scrollbar(
             ui,
             ui.scope_id().with("pf_vsb"),
             track,
@@ -662,7 +665,7 @@ pub fn draw_pf(
         painter_all.rect_stroke(
             banner,
             CornerRadius::same(3),
-            crate::charts::grid_chart::stroke(1.0, pal::WARN),
+            crate::theme::stroke(1.0, pal::WARN),
             egui::StrokeKind::Middle,
         );
         painter_all.text(
@@ -684,17 +687,13 @@ fn draw_xo_cell(painter: &egui::Painter, cell: Rect, direction: PfDirection) {
             let b = pos2(cell.max.x - m, cell.max.y - m);
             let c = pos2(cell.min.x + m, cell.max.y - m);
             let d = pos2(cell.max.x - m, cell.min.y + m);
-            let stroke = crate::charts::grid_chart::stroke(2.0, color);
+            let stroke = crate::theme::stroke(2.0, color);
             painter.line_segment([a, b], stroke);
             painter.line_segment([c, d], stroke);
         }
         PfDirection::Down => {
             let radius = (CELL_W.min(CELL_H)) * 0.5 - 6.0;
-            painter.circle_stroke(
-                cell.center(),
-                radius,
-                crate::charts::grid_chart::stroke(2.0, color),
-            );
+            painter.circle_stroke(cell.center(), radius, crate::theme::stroke(2.0, color));
         }
     }
 }

@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, CornerRadius, FontId, PointerButton, Rect, Sense, Vec2, pos2, vec2};
 
-use crate::charts::grid_chart::{
+use crate::charts::drawing::{
     Axis, Interaction, TooltipLine, clamp_label_x, dashed_hline, dashed_vline, draw_tooltip,
     nice_step,
 };
@@ -124,6 +124,30 @@ fn tooltip_time_format(interval: IntervalId, precision: TimePrecision) -> TsForm
     }
 }
 
+/// K 线图视图参数（固定柱宽、可见切片渲染，水平滚动浏览）。
+/// 成交量副图恒为显示；十字光标默认关闭，可用工具栏「十字」按钮开启。
+#[derive(Debug, Clone)]
+pub struct CandleView {
+    pub crosshair: bool,
+    /// 当前可见根数（每帧由绘制回写，供状态栏显示）。
+    pub visible_count: usize,
+    /// 水平滚动偏移（像素；0 = 最早期数据端）。
+    pub scroll_x: f32,
+    /// 上次绘制的数据根数；变化时滚动锚定到最新一端。
+    pub data_len: usize,
+}
+
+impl Default for CandleView {
+    fn default() -> Self {
+        Self {
+            crosshair: false,
+            visible_count: 0,
+            scroll_x: 0.0,
+            data_len: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CandleFormat {
     pub interval: IntervalId,
@@ -137,7 +161,7 @@ pub fn draw_candles(
     ui: &mut egui::Ui,
     rect: Rect,
     candles: &[Candle],
-    view: &mut crate::state::CandleView,
+    view: &mut CandleView,
     format: CandleFormat,
     interaction: Interaction,
 ) {
@@ -279,7 +303,7 @@ pub fn draw_candles(
             pos2(vol_rect.min.x, vol_rect.min.y - 0.5),
             pos2(vol_rect.max.x, vol_rect.min.y - 0.5),
         ],
-        crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+        crate::theme::stroke(1.0, pal::BORDER),
     );
 
     // ---- 蜡烛 ----
@@ -293,7 +317,7 @@ pub fn draw_candles(
         };
         painter_all.line_segment(
             [pos2(x_c, y_of(c.high)), pos2(x_c, y_of(c.low))],
-            crate::charts::grid_chart::stroke(1.0, color),
+            crate::theme::stroke(1.0, color),
         );
         let y_open = y_of(c.open);
         let y_close = y_of(c.close);
@@ -364,26 +388,26 @@ pub fn draw_candles(
             pos2(axis_rect.min.x - 0.5, rect.min.y),
             pos2(axis_rect.min.x - 0.5, rect.max.y),
         ],
-        crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+        crate::theme::stroke(1.0, pal::BORDER),
     );
     painter_all.line_segment(
         [
             pos2(rect.min.x, time_rect.min.y - 0.5),
             pos2(chart_right, time_rect.min.y - 0.5),
         ],
-        crate::charts::grid_chart::stroke(1.0, pal::BORDER),
+        crate::theme::stroke(1.0, pal::BORDER),
     );
 
     // ---- 横向滚动条（可拖动 thumb / 点击轨道跳转，与点数图同款）----
     // 先暂存新偏移：x_of 闭包仍借用 view.scroll_x，末尾统一写回。
     let mut new_scroll_x = view.scroll_x;
     if max_x > 0.0 {
-        let hit = crate::charts::grid_chart::SCROLLBAR_HIT;
+        let hit = crate::charts::drawing::SCROLLBAR_HIT;
         let track = Rect::from_min_max(
             pos2(body.min.x, body.max.y - hit),
             pos2(body.max.x, body.max.y),
         );
-        new_scroll_x = crate::charts::grid_chart::draw_scrollbar(
+        new_scroll_x = crate::charts::drawing::draw_scrollbar(
             ui,
             ui.scope_id().with("k_hsb"),
             track,
@@ -577,7 +601,7 @@ mod tests {
 
         let mut output = ctx.run_ui(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let mut view = crate::state::CandleView::default();
+                let mut view = CandleView::default();
                 draw_candles(
                     ui,
                     ui.max_rect(),

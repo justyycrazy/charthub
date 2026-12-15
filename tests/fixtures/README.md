@@ -1,6 +1,6 @@
 # 冻结的测试数据（tests/fixtures/）
 
-`src/data/csv_io.rs` 里断言精确数值的用例只读这里的文件，不直接读 `samples/`。
+`src/data/local_import.rs` 里断言精确数值的用例只读这里的文件，不直接读 `samples/`。
 `tests/fixtures/**` 在 `.gitattributes` 中标为 `-text`，字节与行尾原样保留。
 
 ## 来源
@@ -32,7 +32,7 @@ head -n 10 samples/XAUUSDm/XAUUSDm1440.csv > tests/fixtures/mt4/XAUUSDm1440.csv
 ## 有意重新基线化时
 
 把 `samples/` 里对应的文件按上表的取法重新复制到这里（字节不变），然后按失败
-输出更新 `csv_io.rs` 里的期望值。两个 EURUSD 点数图基线（`EURUSDm5.csv`、
+输出更新 `local_import.rs` 里的期望值。两个 EURUSD 点数图基线（`EURUSDm5.csv`、
 `EURUSDm15.csv`）的格值、列数、格数请同时独立核算，不要只抄实现的输出：
 格值由末 100 根 K 线的 ATR 按 2% 相对误差取整得到，列数与格数可以用按算法文档
 独立重写的状态机逐根比对。

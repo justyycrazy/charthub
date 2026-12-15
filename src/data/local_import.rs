@@ -107,7 +107,7 @@ pub struct ImportedData {
 }
 
 #[derive(Debug, Error)]
-pub enum CsvError {
+pub enum LocalImportError {
     #[error("空文件或没有有效数据行")]
     Empty,
     #[error("文件格式不符：{0}")]
@@ -120,7 +120,7 @@ pub enum CsvError {
     TooLarge { limit: u64 },
 }
 
-/// [`CsvError::TooLarge`] 的提示文案：上限恰为整数 MiB 时按 MiB 表述（与其余提示一致），
+/// [`LocalImportError::TooLarge`] 的提示文案：上限恰为整数 MiB 时按 MiB 表述（与其余提示一致），
 /// 否则退回字节数。
 fn too_large_message(limit: u64) -> String {
     const MIB: u64 = 1024 * 1024;
@@ -131,9 +131,9 @@ fn too_large_message(limit: u64) -> String {
     }
 }
 
-fn parse_num(field: Option<&str>, line: usize, name: &str) -> Result<f64, CsvError> {
+fn parse_num(field: Option<&str>, line: usize, name: &str) -> Result<f64, LocalImportError> {
     let raw = field.unwrap_or("").trim();
-    raw.parse::<f64>().map_err(|_| CsvError::Row {
+    raw.parse::<f64>().map_err(|_| LocalImportError::Row {
         line,
         message: format!(
             "{name} 不是合法数字（“{}”）",
@@ -165,29 +165,32 @@ fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
     decoded.into_owned()
 }
 
-fn read_import_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, CsvError> {
+fn read_import_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, LocalImportError> {
     let file = std::fs::File::open(path)
-        .map_err(|e| CsvError::Io(format!("{}（{e}）", path.display())))?;
+        .map_err(|e| LocalImportError::Io(format!("{}（{e}）", path.display())))?;
     if file
         .metadata()
-        .map_err(|e| CsvError::Io(format!("{}（{e}）", path.display())))?
+        .map_err(|e| LocalImportError::Io(format!("{}（{e}）", path.display())))?
         .len()
         > limit
     {
-        return Err(CsvError::TooLarge { limit });
+        return Err(LocalImportError::TooLarge { limit });
     }
     let mut bytes = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| CsvError::Io(format!("{}（{e}）", path.display())))?;
+        .map_err(|e| LocalImportError::Io(format!("{}（{e}）", path.display())))?;
     if bytes.len() as u64 > limit {
-        return Err(CsvError::TooLarge { limit });
+        return Err(LocalImportError::TooLarge { limit });
     }
     Ok(bytes)
 }
 
 /// 按格式导入一个本地数据文件：读字节 → 解码 → 解析 → 推断品种与周期。
-pub fn load_import_file(path: &Path, format: ImportFormat) -> Result<ImportedData, CsvError> {
+pub fn load_import_file(
+    path: &Path,
+    format: ImportFormat,
+) -> Result<ImportedData, LocalImportError> {
     let bytes = read_import_bytes(path, MAX_IMPORT_FILE_BYTES)?;
     let filename = path
         .file_name()
@@ -242,9 +245,9 @@ pub type ParsedCandles = (Vec<Candle>, Option<(String, String)>, TimePrecision);
 /// 格式：第 1 行标题（如「上证指数 (999999)」），第 2 行中文表头，
 /// 数据行 tab 分隔至少 6 列（时间/开/高/低/收/量之后可带数量不定的用户指标列，
 /// 一律忽略）；前两行行尾多一个 `\r`，字段带对齐空格、行尾多一个 tab。
-pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
+pub fn parse_tdx(text: &str) -> Result<ParsedCandles, LocalImportError> {
     if text.trim().is_empty() {
-        return Err(CsvError::Empty);
+        return Err(LocalImportError::Empty);
     }
     // 行尾可能多一个 \r（\r\r\n），全部剥掉。
     let mut lines = text.split('\n').map(|line| line.trim_end_matches('\r'));
@@ -254,7 +257,7 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
 
     let header = lines.next().unwrap_or("");
     if !header.contains("时间") || !header.contains("成交量") {
-        return Err(CsvError::BadFormat(
+        return Err(LocalImportError::BadFormat(
             "缺少通达信中文表头行（时间/开盘/…/成交量），所选文件可能不是通达信导出".to_owned(),
         ));
     }
@@ -275,7 +278,7 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
         // 其后附加列（含中间的空指标列）与行尾多余 tab 一律忽略。
         let fields: Vec<&str> = line.splitn(7, '\t').map(str::trim).collect();
         if fields.len() < 6 {
-            return Err(CsvError::Row {
+            return Err(LocalImportError::Row {
                 line: line_no,
                 message: format!(
                     "通达信数据行至少应为 6 列（时间/开/高/低/收/量），实际为 {}",
@@ -283,7 +286,7 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
                 ),
             });
         }
-        let (time, row_precision) = parse_tdx_time(fields[0]).ok_or(CsvError::Row {
+        let (time, row_precision) = parse_tdx_time(fields[0]).ok_or(LocalImportError::Row {
             line: line_no,
             message: "时间无法解析，支持 YYYY/MM/DD 或 YYYY/MM/DD-HH:MM".to_owned(),
         })?;
@@ -308,7 +311,7 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
         if let Some(prev) = prev_time
             && time <= prev
         {
-            return Err(CsvError::Row {
+            return Err(LocalImportError::Row {
                 line: line_no,
                 message: "时间必须严格递增".to_owned(),
             });
@@ -318,7 +321,7 @@ pub fn parse_tdx(text: &str) -> Result<ParsedCandles, CsvError> {
     }
 
     if out.is_empty() {
-        return Err(CsvError::Empty);
+        return Err(LocalImportError::Empty);
     }
     Ok((out, meta, time_precision))
 }
@@ -354,10 +357,10 @@ fn utc8_timestamp(local: PlainDateTime) -> i64 {
 }
 
 /// 解析 MT4/MT5 导出 CSV（无表头七列：`YYYY.MM.DD,HH:MM,开,高,低,收,量`）。
-pub fn parse_mt4(text: &str) -> Result<Vec<Candle>, CsvError> {
+pub fn parse_mt4(text: &str) -> Result<Vec<Candle>, LocalImportError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim().is_empty() {
-        return Err(CsvError::Empty);
+        return Err(LocalImportError::Empty);
     }
     let mut out: Vec<Candle> = Vec::new();
     let mut prev_time: Option<i64> = None;
@@ -374,14 +377,14 @@ pub fn parse_mt4(text: &str) -> Result<Vec<Candle>, CsvError> {
             } else {
                 format!("{} 列", fields.len())
             };
-            return Err(CsvError::Row {
+            return Err(LocalImportError::Row {
                 line: line_no,
                 message: format!(
                     "MT4 数据行应为 7 列（日期,时间,开,高,低,收,量），实际列数：{actual}"
                 ),
             });
         }
-        let time = parse_mt4_time(fields[0], fields[1]).ok_or(CsvError::Row {
+        let time = parse_mt4_time(fields[0], fields[1]).ok_or(LocalImportError::Row {
             line: line_no,
             message: "时间无法解析，应为 YYYY.MM.DD,HH:MM[:SS]".to_owned(),
         })?;
@@ -403,7 +406,7 @@ pub fn parse_mt4(text: &str) -> Result<Vec<Candle>, CsvError> {
         if let Some(prev) = prev_time
             && time <= prev
         {
-            return Err(CsvError::Row {
+            return Err(LocalImportError::Row {
                 line: line_no,
                 message: "时间必须严格递增".to_owned(),
             });
@@ -413,7 +416,7 @@ pub fn parse_mt4(text: &str) -> Result<Vec<Candle>, CsvError> {
     }
 
     if out.is_empty() {
-        return Err(CsvError::Empty);
+        return Err(LocalImportError::Empty);
     }
     Ok(out)
 }
@@ -557,9 +560,9 @@ fn mt_code_from_stem(stem: &str, interval: IntervalId) -> String {
 }
 
 /// K线合法性校验。
-fn validate_candle(candle: Candle, line: usize) -> Result<(), CsvError> {
+fn validate_candle(candle: Candle, line: usize) -> Result<(), LocalImportError> {
     if !candle.is_valid() {
-        return Err(CsvError::Row {
+        return Err(LocalImportError::Row {
             line,
             message: "数值非法（价格须为有限正数，须满足 high ≥ max(open,close)、low ≤ min(open,close)、volume ≥ 0）"
                 .to_owned(),

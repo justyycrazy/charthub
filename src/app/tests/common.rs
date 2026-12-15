@@ -5,12 +5,12 @@
 
 use super::super::*;
 
-pub(super) use crate::app::market::Feedback;
+pub(super) use crate::app::Feedback;
 pub(super) use crate::data::tapehub_http::{
     BarsRequest, InstrumentCandidate, TapeHubBars, TapeHubError,
 };
 pub(super) use crate::model::market::{AssetType, MarketSegment, SourceId};
-pub(super) use crate::state::PendingCsv;
+pub(super) use crate::state::LocalImport;
 
 pub(super) fn test_app() -> ChartHubApp {
     ChartHubApp {
@@ -40,7 +40,7 @@ pub(super) fn test_app() -> ChartHubApp {
         pf_cache_order: VecDeque::new(),
         last_pf_error: None,
         dialog: None,
-        next_csv_request_id: 1,
+        next_local_import_request_id: 1,
         market_tasks: HashMap::new(),
         next_market_request_id: 1,
         instrument_tasks: HashMap::new(),
@@ -133,8 +133,8 @@ pub(super) fn text_center(
         })
 }
 
-pub(super) fn pending_csv(code: &str) -> PendingCsv {
-    PendingCsv {
+pub(super) fn local_import(code: &str) -> LocalImport {
+    LocalImport {
         filename: format!("{code}.csv"),
         candles: Arc::new(vec![crate::model::market::Candle {
             time: 1_717_372_800,
@@ -153,7 +153,7 @@ pub(super) fn pending_csv(code: &str) -> PendingCsv {
 
 pub(super) fn apply_local_chart(app: &mut ChartHubApp, tab_id: u64, code: &str) {
     let mut draft = DraftConfig::new();
-    draft.pending_csv = Some(pending_csv(code));
+    draft.local_import = Some(local_import(code));
     let index = app.tabs.iter().position(|tab| tab.id == tab_id).unwrap();
     app.tabs[index].draft = draft.clone();
     apply_local_draft(app, tab_id, &draft);
@@ -161,8 +161,8 @@ pub(super) fn apply_local_chart(app: &mut ChartHubApp, tab_id: u64, code: &str) 
 
 /// 把带文件数据的草稿应用到标签 `tab_id`。
 pub(super) fn apply_local_draft(app: &mut ChartHubApp, tab_id: u64, draft: &DraftConfig) {
-    let csv = draft.pending_csv.as_ref().expect("草稿应带文件数据");
-    app.apply_csv_config(tab_id, draft, csv, Feedback::Quiet)
+    let imported = draft.local_import.as_ref().expect("草稿应带文件数据");
+    app.apply_local_import(tab_id, draft, imported, Feedback::Quiet)
         .unwrap();
 }
 
@@ -245,11 +245,16 @@ pub(super) fn fill_network_slots(app: &mut ChartHubApp) {
     assert_eq!(app.active_network_tasks(), MAX_NETWORK_TASKS);
 }
 
-pub(super) fn queue_csv(app: &mut ChartHubApp, tab_id: u64, request_id: u64, pending: PendingCsv) {
+pub(super) fn queue_local_import(
+    app: &mut ChartHubApp,
+    tab_id: u64,
+    request_id: u64,
+    pending: LocalImport,
+) {
     let (tx, rx) = mpsc::channel();
-    tx.send(DialogOutcome::CsvPicked(Ok(Some(pending))))
+    tx.send(LocalImportOutcome::FilePicked(Ok(Some(pending))))
         .unwrap();
-    app.dialog = Some(CsvImportTask {
+    app.dialog = Some(LocalImportTask {
         tab_id,
         request_id,
         rx,

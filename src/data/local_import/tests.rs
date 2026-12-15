@@ -1,4 +1,4 @@
-//! `csv_io.rs` 的单元测试。
+//! `local_import.rs` 的单元测试。
 
 use super::*;
 
@@ -7,13 +7,13 @@ fn reachable_parsers_report_non_numeric_rows_with_line_numbers() {
     let tdx = "TEST (TEST)\n时间\t开盘\t最高\t最低\t收盘\t成交量\n2026/01/01\t1\t2\t0.5\t1.5\t10\n2026/01/02\tabc\t2\t0.5\t1.5\t10\n";
     assert!(matches!(
         parse_tdx(tdx),
-        Err(CsvError::Row { line: 4, message }) if message.contains("开盘")
+        Err(LocalImportError::Row { line: 4, message }) if message.contains("开盘")
     ));
 
     let mt4 = "2026.01.01,00:00,1,2,0.5,1.5,10\n2026.01.02,00:00,abc,2,0.5,1.5,10\n";
     assert!(matches!(
         parse_mt4(mt4),
-        Err(CsvError::Row { line: 2, message }) if message.contains("open")
+        Err(LocalImportError::Row { line: 2, message }) if message.contains("open")
     ));
 }
 
@@ -30,7 +30,7 @@ fn reachable_parsers_reject_invalid_numbers_ohlc_and_decreasing_time() {
         assert!(
             matches!(
                 parse_tdx(&format!("{tdx_header}{rows}")),
-                Err(CsvError::Row { .. })
+                Err(LocalImportError::Row { .. })
             ),
             "通达信非法数据应被拒绝：{rows}"
         );
@@ -44,7 +44,7 @@ fn reachable_parsers_reject_invalid_numbers_ohlc_and_decreasing_time() {
     ];
     for rows in mt4_cases {
         assert!(
-            matches!(parse_mt4(rows), Err(CsvError::Row { .. })),
+            matches!(parse_mt4(rows), Err(LocalImportError::Row { .. })),
             "MT4 非法数据应被拒绝：{rows}"
         );
     }
@@ -60,7 +60,7 @@ fn rejects_blank_tdx_volume_with_line_number() {
             format!("2026/01/01\t1\t2\t0.5\t1.5\t10\n2026/01/02\t1\t2\t0.5\t1.5\t{blank}\tMACD\n");
         let error = parse_tdx(&format!("{header}{rows}")).expect_err("空白成交量应被拒绝");
         match error {
-            CsvError::Row { line, message } => {
+            LocalImportError::Row { line, message } => {
                 assert_eq!(line, 4, "blank={blank:?}");
                 assert!(message.contains("成交量"), "blank={blank:?}：{message}");
             }
@@ -71,7 +71,7 @@ fn rejects_blank_tdx_volume_with_line_number() {
     // 空白成交量恰好是行尾最后一列：裁掉 tab 后只剩 5 列，同样带行号报错，只是归为列数不足。
     let error = parse_tdx(&format!("{header}2026/01/01\t1\t2\t0.5\t1.5\t\n"))
         .expect_err("只有 5 列的数据行应被拒绝");
-    assert!(matches!(error, CsvError::Row { line: 3, .. }));
+    assert!(matches!(error, LocalImportError::Row { line: 3, .. }));
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn rejects_blank_mt4_volume_with_line_number() {
             format!("2026.01.01,00:00,1,2,0.5,1.5,10\n2026.01.02,00:00,1,2,0.5,1.5,{blank}\n");
         let error = parse_mt4(&rows).expect_err("空白 volume 应被拒绝");
         match error {
-            CsvError::Row { line, message } => {
+            LocalImportError::Row { line, message } => {
                 assert_eq!(line, 2, "blank={blank:?}");
                 assert!(message.contains("volume"), "blank={blank:?}：{message}");
             }
@@ -97,26 +97,29 @@ fn import_file_size_limit_accepts_boundary_and_rejects_overflow() {
         .join("target")
         .join("tmp");
     std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join(format!("csv_import_limit_{}.csv", std::process::id()));
+    let path = directory.join(format!("local_import_limit_{}.csv", std::process::id()));
     std::fs::write(&path, b"123456789").unwrap();
     let too_large = read_import_bytes(&path, 8);
     std::fs::write(&path, b"12345678").unwrap();
     let exact = read_import_bytes(&path, 8);
     let _ = std::fs::remove_file(&path);
 
-    assert!(matches!(too_large, Err(CsvError::TooLarge { limit: 8 })));
+    assert!(matches!(
+        too_large,
+        Err(LocalImportError::TooLarge { limit: 8 })
+    ));
     assert_eq!(exact.unwrap(), b"12345678");
 }
 
 #[test]
 fn too_large_display_uses_mib_for_whole_mib_limits() {
-    let text = CsvError::TooLarge {
+    let text = LocalImportError::TooLarge {
         limit: MAX_IMPORT_FILE_BYTES,
     }
     .to_string();
     assert!(text.contains("64 MiB"), "整数 MiB 应按 MiB 表述：{text}");
 
-    let text = CsvError::TooLarge { limit: 8 }.to_string();
+    let text = LocalImportError::TooLarge { limit: 8 }.to_string();
     assert!(text.contains("8 字节"), "非整数 MiB 退回字节：{text}");
     assert!(!text.contains("MiB"), "字节表述不应出现 MiB：{text}");
 }
@@ -302,7 +305,7 @@ fn rejects_tdx_row_with_too_few_columns() {
     let text = "上证指数 (999999)\r\r\n时间\t开盘\t最高\t最低\t收盘\t成交量\r\r\n 2025/03/03\t 10\t 11\t 9\t 10.5\r\n";
     let err = parse_tdx(text).expect_err("少于 6 列的数据行应失败");
     match err {
-        CsvError::Row { line, message } => {
+        LocalImportError::Row { line, message } => {
             assert_eq!(line, 3);
             assert!(message.contains("至少"), "提示应包含「至少」：{message}");
         }
@@ -635,7 +638,7 @@ fn from_minutes_maps_known_and_rejects_unknown() {
 fn rejects_mt4_file_as_tdx() {
     let err = load_import_file(&samples_path("XAUUSDm/XAUUSDm5.csv"), ImportFormat::TdxTxt)
         .expect_err("喂错格式应失败");
-    assert!(matches!(err, CsvError::BadFormat(_)));
+    assert!(matches!(err, LocalImportError::BadFormat(_)));
 }
 
 #[test]
@@ -658,7 +661,7 @@ fn local_field_errors_and_delimiter_floods_are_bounded() {
     let flooded = format!("x{}x", ",".repeat(1 << 20));
     assert!(matches!(
         parse_mt4(&flooded),
-        Err(CsvError::Row { line: 1, message }) if message.contains("超过 7 列")
+        Err(LocalImportError::Row { line: 1, message }) if message.contains("超过 7 列")
     ));
 }
 
@@ -674,15 +677,15 @@ fn tdx_extra_indicator_columns_remain_supported_with_bounded_split() {
 
 #[test]
 fn rejects_empty_tdx_and_mt4() {
-    assert!(matches!(parse_tdx(""), Err(CsvError::Empty)));
-    assert!(matches!(parse_mt4("   \r\n"), Err(CsvError::Empty)));
+    assert!(matches!(parse_tdx(""), Err(LocalImportError::Empty)));
+    assert!(matches!(parse_mt4("   \r\n"), Err(LocalImportError::Empty)));
 }
 
 #[test]
 fn rejects_mt4_bad_row_with_line_number() {
     let err = parse_mt4("2026.11.11,12:20,1,1,1\n").expect_err("列数不足应失败");
     match err {
-        CsvError::Row { line, message } => {
+        LocalImportError::Row { line, message } => {
             assert_eq!(line, 1);
             assert!(message.contains("7 列"));
         }

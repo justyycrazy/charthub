@@ -27,7 +27,7 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
             p.rect_stroke(
                 logo,
                 CornerRadius::same(6),
-                crate::charts::grid_chart::stroke(1.2, pal::ACCENT),
+                crate::theme::stroke(1.2, pal::ACCENT),
                 egui::StrokeKind::Middle,
             );
             p.text(
@@ -109,7 +109,7 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                     p.rect_stroke(
                         rect,
                         CornerRadius::ZERO,
-                        crate::charts::grid_chart::stroke(1.5, pal::ACCENT),
+                        crate::theme::stroke(1.5, pal::ACCENT),
                         egui::StrokeKind::Middle,
                     );
                 }

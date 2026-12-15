@@ -2,10 +2,6 @@
 
 use egui::{Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Sense, Shape, Ui, Vec2, pos2};
 
-/// 构造线宽 / 颜色描边（显式 `f32` 参数，避免字面量类型回退告警）。
-/// 转发自 [`crate::theme::stroke`]。
-pub use crate::theme::stroke;
-
 /// 图表是否响应鼠标与键盘。设置窗口打开时，背后的图表只读。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interaction {
@@ -54,7 +50,7 @@ pub fn nice_step(range: f64, target_lines: usize) -> f64 {
 pub fn dashed_hline(p: &Painter, x0: f32, x1: f32, y: f32, color: Color32) {
     let shapes = Shape::dashed_line(
         &[pos2(x0, y), pos2(x1, y)],
-        crate::charts::grid_chart::stroke(1.0, color),
+        crate::theme::stroke(1.0, color),
         5.0,
         4.0,
     );
@@ -65,7 +61,7 @@ pub fn dashed_hline(p: &Painter, x0: f32, x1: f32, y: f32, color: Color32) {
 pub fn dashed_vline(p: &Painter, x: f32, y0: f32, y1: f32, color: Color32) {
     let shapes = Shape::dashed_line(
         &[pos2(x, y0), pos2(x, y1)],
-        crate::charts::grid_chart::stroke(1.0, color),
+        crate::theme::stroke(1.0, color),
         5.0,
         4.0,
     );
@@ -121,7 +117,7 @@ pub fn draw_tooltip(p: &Painter, area: Rect, at: Pos2, lines: &[TooltipLine], fo
     p.rect_stroke(
         rect,
         CornerRadius::same(3),
-        crate::charts::grid_chart::stroke(1.0, crate::theme::palette::BORDER2),
+        crate::theme::stroke(1.0, crate::theme::palette::BORDER2),
         egui::StrokeKind::Middle,
     );
     for (index, galley) in galleys.iter().enumerate() {

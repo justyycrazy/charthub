@@ -1,12 +1,14 @@
 //! 点数图 / 量数图：共用点数列算法、固定格子绘制与量数换算。
+//! `Pf` 是 Point Figure 的缩写。
 //!
 //! 点数列算法以 `wyckoff-chart-core/wyckoff_chart.py::build_columns` 为范本移植
 //! （原应用逆向算法，经 24 根真数据基线 T1/T2/T3 验证）：LP 逐格状态机 +
 //! 尖端桶量分配，点数图（XO）与量数图（量数）共享同一骨架。
-//! 框选测量在 [`measure`]，固定格子绘制在 [`draw`]。
+//! 视图状态在 [`view`]，框选测量在 [`measure`]，固定格子绘制在 [`draw`]。
 
 mod draw;
 mod measure;
+mod view;
 
 use std::collections::{HashMap, VecDeque};
 
@@ -19,6 +21,7 @@ use crate::theme::palette as pal;
 // 对外路径保持 `crate::charts::point_figure::X` 不变。
 pub use draw::{PfMode, draw_pf};
 pub use measure::{PfMeasurement, PfSelection};
+pub use view::{PfKey, PfSelParams, PfState};
 
 // ===========================================================================
 // 共用点数列算法

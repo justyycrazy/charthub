@@ -1,6 +1,7 @@
 //! `state.rs` 的单元测试。
 
 use super::*;
+use crate::charts::point_figure::{PfKey, PfState};
 use crate::model::market::{ASSET_TYPES, AssetType, Candle, ChartType, SourceId};
 use std::sync::Arc;
 
@@ -66,7 +67,7 @@ fn applied(chart_type: ChartType) -> AppliedChart {
     AppliedChart {
         source: SourceId::TapeHub,
         provider: "TapeHub".to_owned(),
-        requested_provider: Some("auto".to_owned()),
+        requested_feed: Some("auto".to_owned()),
         asset_type: Some(AssetType::Stock),
         display_code: "CN-SSE-600519".to_owned(),
         name: "CN-SSE-600519".to_owned(),
@@ -81,7 +82,7 @@ fn applied(chart_type: ChartType) -> AppliedChart {
         data: sample_candles(),
         volume_complete: true,
         time_precision: TimePrecision::DateTime,
-        csv_file: None,
+        local_filename: None,
         loaded_at: 0,
         data_notice: None,
     }
@@ -250,8 +251,8 @@ fn tab_title_and_period_use_applied_standard_metadata() {
 #[test]
 fn daily_status_uses_date_only_even_when_source_has_time() {
     let mut local = applied(ChartType::Candlestick);
-    local.source = SourceId::LocalCsv;
-    local.csv_file = Some("demo.csv".to_owned());
+    local.source = SourceId::LocalFile;
+    local.local_filename = Some("demo.csv".to_owned());
     local.time_precision = TimePrecision::DateTime;
     assert_eq!(
         local.status_label(),
@@ -331,7 +332,7 @@ fn draft_edits_do_not_change_applied_config() {
 #[test]
 fn reset_draft_restores_initial_panel_and_preserves_applied_chart() {
     let mut tab = stock_tab();
-    tab.draft.pending_csv = Some(PendingCsv {
+    tab.draft.local_import = Some(LocalImport {
         filename: "demo.csv".to_owned(),
         candles: sample_candles(),
         time_precision: TimePrecision::Date,
@@ -339,7 +340,6 @@ fn reset_draft_restores_initial_panel_and_preserves_applied_chart() {
         name: None,
         interval: IntervalId::Custom,
     });
-    tab.draft.provider = ProviderKind::Local;
     tab.instrument_request = Some(9);
     tab.applied = Some(applied(ChartType::Candlestick));
 
@@ -350,7 +350,6 @@ fn reset_draft_restores_initial_panel_and_preserves_applied_chart() {
         tab.draft.chart_type,
         tab.applied.as_ref().unwrap().chart_type
     );
-    assert_eq!(tab.draft.provider, ProviderKind::TapeHub);
     assert_eq!(tab.draft.feed, DEFAULT_TAPEHUB_FEED);
     assert!(tab.draft.code.is_empty());
     assert_eq!(tab.draft.asset_type, None);
@@ -359,7 +358,7 @@ fn reset_draft_restores_initial_panel_and_preserves_applied_chart() {
     assert_eq!(tab.draft.interval, None);
     assert_eq!(tab.draft.date_from, None);
     assert_eq!(tab.draft.date_to, None);
-    assert!(tab.draft.pending_csv.is_none());
+    assert!(tab.draft.local_import.is_none());
     assert_eq!(tab.instrument_request, None);
     assert_eq!(tab.applied.as_ref().unwrap().display_code, "CN-SSE-600519");
 }

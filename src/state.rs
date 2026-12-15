@@ -1,11 +1,13 @@
-//! 应用状态：草稿 / 已应用配置、标签页、图表视图参数与数据缓存。
+//! 应用状态：草稿 / 已应用配置、标签页与 Toast。
+//! 图表视图状态定义在各图表模块，由 [`Tab`] 持有。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::Vec2;
 use time::{Date, Month};
 
+use crate::charts::candle::CandleView;
+use crate::charts::point_figure::PfState;
 use crate::model::market::{
     AssetType, ChartType, Exchange, IntervalId, MarketSegment, SourceId, TimePrecision,
 };
@@ -59,7 +61,7 @@ pub fn default_date_range_for_interval(
 
 /// 已选择的本地数据文件（选择成功后立即应用；清除时恢复初始面板并保留当前图表）。
 #[derive(Debug, Clone)]
-pub struct PendingCsv {
+pub struct LocalImport {
     pub filename: String,
     pub candles: Arc<Vec<crate::model::market::Candle>>,
     pub time_precision: TimePrecision,
@@ -93,7 +95,6 @@ pub struct DraftConfig {
     pub segment: Option<MarketSegment>,
     /// 尚未选择交易所时为 None；外汇/加密选定资产后固定 GLOBAL。
     pub exchange: Option<Exchange>,
-    pub provider: ProviderKind,
     /// 当前标签请求使用的 TapeHub 数据通道。
     pub feed: String,
     pub code: String,
@@ -102,14 +103,7 @@ pub struct DraftConfig {
     pub date_from: Option<Date>,
     /// 日期范围结束（UTC+8 日期，含端点；TapeHub 确认前必填）。
     pub date_to: Option<Date>,
-    pub pending_csv: Option<PendingCsv>,
-}
-
-/// 草稿中的提供方：TapeHub 或本地 CSV。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderKind {
-    TapeHub,
-    Local,
+    pub local_import: Option<LocalImport>,
 }
 
 impl DraftConfig {
@@ -120,13 +114,12 @@ impl DraftConfig {
             asset_type: None,
             segment: None,
             exchange: None,
-            provider: ProviderKind::TapeHub,
             feed: DEFAULT_TAPEHUB_FEED.to_owned(),
             code: String::new(),
             interval: None,
             date_from: None,
             date_to: None,
-            pending_csv: None,
+            local_import: None,
         }
     }
 
@@ -190,7 +183,7 @@ impl DraftConfig {
 pub struct AppliedChart {
     pub source: SourceId,
     pub provider: String,
-    pub requested_provider: Option<String>,
+    pub requested_feed: Option<String>,
     pub asset_type: Option<AssetType>,
     pub display_code: String,
     pub name: String,
@@ -209,7 +202,7 @@ pub struct AppliedChart {
     /// 所有数据行均有成交量；空数据按完整处理，由点数列算法单独报告空态。
     pub volume_complete: bool,
     pub time_precision: TimePrecision,
-    pub csv_file: Option<String>,
+    pub local_filename: Option<String>,
     pub loaded_at: i64,
     pub data_notice: Option<String>,
 }
@@ -275,122 +268,9 @@ impl AppliedChart {
                     self.provider
                 )
             }
-            SourceId::LocalCsv => {
-                let filename = self.csv_file.as_deref().unwrap_or("本地文件");
+            SourceId::LocalFile => {
+                let filename = self.local_filename.as_deref().unwrap_or("本地文件");
                 format!("{filename} | 数据 {rows} 行{time_range}")
-            }
-        }
-    }
-}
-
-/// K 线图视图参数（固定柱宽、可见切片渲染，水平滚动浏览）。
-/// 成交量副图恒为显示；十字光标默认关闭，可用工具栏「十字」按钮开启。
-#[derive(Debug, Clone)]
-pub struct CandleView {
-    pub crosshair: bool,
-    /// 当前可见根数（每帧由绘制回写，供状态栏显示）。
-    pub visible_count: usize,
-    /// 水平滚动偏移（像素；0 = 最早期数据端）。
-    pub scroll_x: f32,
-    /// 上次绘制的数据根数；变化时滚动锚定到最新一端。
-    pub data_len: usize,
-}
-
-impl Default for CandleView {
-    fn default() -> Self {
-        Self {
-            crosshair: false,
-            visible_count: 0,
-            scroll_x: 0.0,
-            data_len: 0,
-        }
-    }
-}
-
-/// 选区 / 测量的参数身份快照（格值位级, 转向值, 数据身份），不符即整体失效。
-pub type PfSelParams = (u64, u32, Option<u64>);
-
-/// 点数图 / 量数图状态与参数。
-#[derive(Debug, Clone)]
-pub struct PfState {
-    pub box_input: String,
-    pub box_value: f64,
-    pub box_error: Option<String>,
-    pub reversal: u32,
-    pub scroll: Vec2,
-    pub scroll_to_latest: bool,
-    pub data_id: Option<u64>,
-    pub view_key: Option<PfKey>,
-    /// 最近一次确定性计算失败；同键不重复进入点数列状态机。
-    pub failed_calculation: Option<(PfKey, String)>,
-    /// 框选格矩形（左键拖拽标记，测量输入；右键菜单触发投射）。
-    pub selection: Option<crate::charts::point_figure::PfSelection>,
-    /// 框选首尾格（拖拽起点 / 终点格，列, level）：判定首尾标记类型一致性。
-    pub selection_ends: Option<((usize, i32), (usize, i32))>,
-    /// 框选拖拽进行中的起点格（列, level）。
-    pub selection_anchor: Option<(usize, i32)>,
-    /// 最近一次测量结果（目标位叠加绘制）。
-    pub measurement: Option<crate::charts::point_figure::PfMeasurement>,
-    /// 选区 / 测量创建时的参数身份（见 [`PfSelParams`]）。
-    pub sel_params: Option<PfSelParams>,
-}
-
-impl Default for PfState {
-    fn default() -> Self {
-        Self {
-            box_input: String::new(),
-            box_value: 0.0,
-            box_error: None,
-            reversal: crate::charts::point_figure::DEFAULT_REVERSAL,
-            scroll: Vec2::ZERO,
-            scroll_to_latest: true,
-            data_id: None,
-            view_key: None,
-            failed_calculation: None,
-            selection: None,
-            selection_ends: None,
-            selection_anchor: None,
-            measurement: None,
-            sel_params: None,
-        }
-    }
-}
-
-impl PfState {
-    pub fn sync_view_key(&mut self, key: PfKey) {
-        if self.data_id != Some(key.data_id) {
-            self.data_id = Some(key.data_id);
-            self.scroll_to_latest = true;
-        }
-        if self.view_key.as_ref() != Some(&key) {
-            self.view_key = Some(key);
-            self.scroll_to_latest = true;
-        }
-    }
-
-    /// 解析箱格值输入：留空或 0 表示自动；非法输入记录错误信息。
-    pub fn update_box_from_input(&mut self) {
-        let text = self.box_input.trim();
-        if text.is_empty() {
-            self.box_value = 0.0;
-            self.box_error = None;
-            return;
-        }
-        match text.parse::<f64>() {
-            Ok(v) if v.is_finite() && v > 0.0 => {
-                self.box_value = v;
-                self.box_error = None;
-            }
-            // 浮点字面量模式按数值相等匹配，-0 同样归入自动。
-            Ok(0.0) => {
-                self.box_value = 0.0;
-                self.box_error = None;
-            }
-            Ok(v) => {
-                self.box_error = Some(format!("箱格值需为大于 0 的数值（当前 {v}）"));
-            }
-            Err(_) => {
-                self.box_error = Some("箱格值需为数字，留空或 0 表示自动".to_owned());
             }
         }
     }
@@ -406,7 +286,7 @@ pub struct Tab {
     pub pf: PfState,
     pub market_request: Option<u64>,
     pub instrument_request: Option<u64>,
-    pub csv_request: Option<u64>,
+    pub local_import_request: Option<u64>,
 }
 
 impl Tab {
@@ -419,7 +299,7 @@ impl Tab {
             pf: PfState::default(),
             market_request: None,
             instrument_request: None,
-            csv_request: None,
+            local_import_request: None,
         }
     }
 
@@ -431,7 +311,7 @@ impl Tab {
         self.draft = DraftConfig::new();
         self.draft.chart_type = chart_type;
         self.instrument_request = None;
-        self.csv_request = None;
+        self.local_import_request = None;
     }
 
     pub fn title(&self) -> String {
@@ -444,15 +324,6 @@ impl Tab {
     pub fn can_close(&self, tab_count: usize) -> bool {
         tab_count > 1 || self.applied.is_some()
     }
-}
-
-/// 点数图缓存键：数据代次 + 箱格 + 反转 + 精度。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PfKey {
-    pub data_id: u64,
-    pub box_bits: u64,
-    pub reversal: u32,
-    pub precision: u32,
 }
 
 /// Toast 提示。

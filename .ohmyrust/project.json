@@ -12,7 +12,7 @@
     },
     {
       "added_at": "2026-12-12T02:06:42Z",
-      "file": "src/model/settings.rs",
+      "file": "src/model/config.rs",
       "reason": "`impl From<bool> for ExistingFile` 是标准库规定的 trait 签名，参数类型必须是 bool。它把 `Loaded::backup_pending` 这个加载状态映射为写入策略，save / write_config_file 本身已改为枚举参数。",
       "rule": "RAW_BOOL_PARAM"
     },

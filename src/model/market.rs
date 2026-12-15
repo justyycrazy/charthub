@@ -489,12 +489,12 @@ impl IntervalId {
     }
 }
 
-/// 行情来源。本地 CSV 属于文件来源，不是第二个网络数据源。
+/// 行情来源。本地文件是文件来源，不是第二个网络数据源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceId {
     TapeHub,
-    LocalCsv,
+    LocalFile,
 }
 
 /// 原始数据的时间精度，用于保留仅日期与带时间数据的显示差异。

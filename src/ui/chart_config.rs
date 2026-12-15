@@ -81,14 +81,14 @@ pub fn show(app: &mut ChartHubApp, ui: &mut egui::Ui) {
 }
 
 fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
-    let csv_pending = app.tabs[app.active].draft.pending_csv.is_some();
+    let local_import_active = app.tabs[app.active].draft.local_import.is_some();
 
     // ---- 1. 品种代码 ----
     section_header(ui, "品种代码");
-    if csv_pending {
+    if local_import_active {
         let mut display = app.tabs[app.active]
             .draft
-            .pending_csv
+            .local_import
             .as_ref()
             .map(|p| p.filename.clone())
             .unwrap_or_default();
@@ -193,12 +193,12 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     // ---- 2. 时间周期：日内一行，日 / 周 / 月一行（「未定义」不在可选行，
     //      仅本地文件无法识别周期时以禁用形式出现）----
     section_header(ui, "时间周期");
-    if csv_pending {
+    if local_import_active {
         // 本地文件周期由导入时起始几根 K 线的相邻间隔推断；无法识别时显示为禁用的
         // 「未定义」标签，文件名后缀只参与 MT 品种代码剥离。
         let interval = app.tabs[app.active]
             .draft
-            .pending_csv
+            .local_import
             .as_ref()
             .map(|pending| pending.interval)
             .unwrap_or(IntervalId::Custom);
@@ -216,7 +216,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         let draft = &mut app.tabs[app.active].draft;
         let f0 = draft.date_from;
         // 本地数据文件路径下日期由文件决定，只读展示。
-        let editing = Enabled::from(!csv_pending);
+        let editing = Enabled::from(!local_import_active);
         calendar_row(
             ui,
             "ch_date_from",
@@ -244,7 +244,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     section_header(ui, "数据源");
     // 本地数据文件行：状态点恒为绿色（本地文件始终可用）。
     egui::Frame::NONE
-        .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER))
+        .stroke(crate::theme::stroke(1.0, pal::BORDER))
         .inner_margin(Margin::symmetric(8, 6))
         .corner_radius(CornerRadius::same(3))
         .show(ui, |ui| {
@@ -274,17 +274,17 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
                         ui.set_min_width(110.0);
                         for format in crate::app::ImportFormat::ALL {
                             if popup_menu_entry(ui, format.label(), MenuEntry::Normal).clicked() {
-                                app.start_csv_import(format);
+                                app.start_local_import(format);
                                 ui.close();
                             }
                         }
                     });
-                    let has_pending = app.tabs[app.active].draft.pending_csv.is_some();
-                    if has_pending
+                    let has_local_import = app.tabs[app.active].draft.local_import.is_some();
+                    if has_local_import
                         && icon_button(ui, Icon::Close, vec2(18.0, 20.0), Enabled::Yes, "清除")
                             .clicked()
                     {
-                        app.clear_pending_csv();
+                        app.clear_local_import();
                     }
                 });
             });
@@ -292,9 +292,9 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     // TapeHub 行：右侧箭头始终可打开数据通道单选菜单。
     // 本地数据文件导入后隐藏：数据源唯一，只剩数据文件行。
-    if !csv_pending {
+    if !local_import_active {
         egui::Frame::NONE
-            .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER))
+            .stroke(crate::theme::stroke(1.0, pal::BORDER))
             .inner_margin(Margin::symmetric(8, 6))
             .corner_radius(CornerRadius::same(3))
             .show(ui, |ui| {
@@ -337,12 +337,12 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     }
     // 数据源行以下内容（分隔线 / 资产类型 / 交易所 / 确认按钮）仅 TapeHub 路径需要；
     // 本地文件导入后已自动绘图，无需再确认。
-    if !csv_pending {
+    if !local_import_active {
         section_divider(ui);
     }
 
     // ---- 5. 数据资产：选择资产后才出现对应市场分段。----
-    if !csv_pending {
+    if !local_import_active {
         section_header(ui, "资产类型");
         let current_asset = app.tabs[app.active].draft.asset_type;
         ui.horizontal(|ui| {
@@ -381,7 +381,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
         }
         None => false,
     };
-    if !csv_pending && exchange_visible {
+    if !local_import_active && exchange_visible {
         section_header(ui, "交易所");
         let rows = match app.tabs[app.active].draft.segment {
             Some(seg) => Exchange::rows_for_segment(seg),
@@ -401,7 +401,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     }
 
     // ---- 7. 确认（仅 TapeHub 路径显示；本地文件导入后已自动绘图）----
-    if csv_pending {
+    if local_import_active {
         return;
     }
     let loading = app.market_loading_current();
@@ -427,7 +427,7 @@ fn body(app: &mut ChartHubApp, ui: &mut egui::Ui) {
     p.rect_stroke(
         rect,
         CornerRadius::same(3),
-        crate::charts::grid_chart::stroke(1.0, stroke_color),
+        crate::theme::stroke(1.0, stroke_color),
         egui::StrokeKind::Middle,
     );
     p.text(
@@ -493,7 +493,7 @@ fn calendar_row(
     };
     let mut popup_resp: Option<egui::Response> = None;
     egui::Frame::NONE
-        .stroke(crate::charts::grid_chart::stroke(1.0, pal::BORDER))
+        .stroke(crate::theme::stroke(1.0, pal::BORDER))
         .inner_margin(Margin::symmetric(8, 4))
         .corner_radius(CornerRadius::same(3))
         .show(ui, |ui| {
@@ -679,7 +679,7 @@ fn calendar_popup(ui: &mut egui::Ui, id: egui::Id, current: Option<Date>) -> Opt
                 } else {
                     Color32::TRANSPARENT
                 })
-                .stroke(crate::charts::grid_chart::stroke(1.0, stroke_color))
+                .stroke(crate::theme::stroke(1.0, stroke_color))
                 .min_size(vec2(26.0, 20.0))
                 .corner_radius(CornerRadius::same(3));
                 if ui.add(btn).clicked() {

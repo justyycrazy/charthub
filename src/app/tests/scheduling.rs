@@ -223,9 +223,9 @@ fn url_change_invalidates_all_old_data_tasks() {
 #[test]
 fn new_tab_inserts_left_and_preserves_task_identity() {
     let mut app = test_app();
-    app.tabs[0].csv_request = Some(9);
+    app.tabs[0].local_import_request = Some(9);
     app.tab_scroll_x = 50.0;
-    queue_csv(&mut app, 1, 9, pending_csv("OLD-TAB"));
+    queue_local_import(&mut app, 1, 9, local_import("OLD-TAB"));
 
     app.new_tab();
 
