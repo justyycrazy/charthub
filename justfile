@@ -21,3 +21,6 @@ audit:
   cargo deny check
   cargo audit
   cargo machete
+
+serena:
+  PYTHONUTF8=1 serena-agent start-mcp-server --project . --context ide --transport streamable-http --host 127.0.0.1 --port 19122 --open-web-dashboard false
