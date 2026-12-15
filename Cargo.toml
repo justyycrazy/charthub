@@ -51,7 +51,7 @@ opt-level = "z"
 panic = "abort"
 strip = "symbols"
 
-# Lint 规则（`ohmyrust init` 生成后调整）。测试代码的 panic 类规则豁免见 clippy.toml。
+# Lint 规则。测试代码的 panic 类规则豁免见 clippy.toml。
 # 暂未启用 clippy 的 cast_* 数值转换规则：渲染代码里有大量 `as` 转换，需要单独一轮清理。
 
 [lints.rust]

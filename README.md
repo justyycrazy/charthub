@@ -11,7 +11,6 @@ cargo run          # 启动桌面应用
 cargo test         # 单元测试与样本解析
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
-ohmyrust audit     # 静态审计（安装了 ohmyrust 时）
 cargo build --release
 ```
 
@@ -126,7 +125,6 @@ tests/
 ## 开发护栏
 
 - `Cargo.toml` 的 `[lints]` 与 `clippy.toml` 禁止生产代码里的 `unwrap` / `expect` / `panic`、不带 `reason` 的 `#[allow]`，以及布尔函数参数；测试代码不受 panic 类规则限制。
-- `ohmyrust audit` 做零编译的静态审计；确属必要的例外记录在 `.ohmyrust/project.json` 的 `waivers` 里，每条带文件范围与理由。
 - `just check` 跑 fmt 与 clippy，`just test` 跑测试。
 - `cargo deny check` 按 `deny.toml` 检查依赖的安全公告、许可证与来源（本机需装有 cargo-deny，取公告库需要能访问 GitHub；不在 CI 里执行）。
 - GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上执行同样的检查。
