@@ -129,6 +129,22 @@ tests/
 - `cargo deny check` 按 `deny.toml` 检查依赖的安全公告、许可证与来源（本机需装有 cargo-deny，取公告库需要能访问 GitHub；不在 CI 里执行）。
 - GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上执行同样的检查。
 
+### Serena（可选）
+
+项目提供 Serena 的 Rust 语言服务器配置。使用前确保 `serena-agent` 和 `rust-analyzer` 可通过 `PATH` 调用，然后在项目根目录启动共享 MCP（Model Context Protocol）服务：
+
+```bash
+just serena
+```
+
+该命令使用 Streamable HTTP 传输，并监听本机回环地址。在支持该传输方式的 MCP 客户端中添加以下服务器地址；多个客户端可连接同一实例。保持 `just serena` 进程运行，并按客户端要求完成工作区信任或重新连接。
+
+```text
+http://127.0.0.1:19122/mcp
+```
+
+`.serena/project.local.yml` 用于本机覆盖项目配置；该文件以及 `.serena/cache/`、`.serena/logs/` 不会纳入版本控制。
+
 ## 核心设计
 
 - **草稿 / 已应用严格分离**：只有确认或本地文件成功导入后才替换已应用图表。
