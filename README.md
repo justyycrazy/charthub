@@ -124,7 +124,7 @@ tests/
 
 ## 开发护栏
 
-- `Cargo.toml` 的 `[lints]` 与 `clippy.toml` 禁止生产代码里的 `unwrap` / `expect` / `panic`、不带 `reason` 的 `#[allow]`，以及布尔函数参数；测试代码不受 panic 类规则限制。
+- `Cargo.toml` 的 `[lints]` 与 `clippy.toml` 禁止生产代码里的 `unwrap` / `expect` / `panic` 以及布尔函数参数；测试代码不受 panic 类规则限制。所有代码均禁止使用 `#[allow]`，确需 lint 例外时使用 `#[expect]` 并注明 `reason`。
 - `just check` 跑 fmt 与 clippy，`just test` 跑测试。
 - `cargo deny check` 按 `deny.toml` 检查依赖的安全公告、许可证与来源（本机需装有 cargo-deny，取公告库需要能访问 GitHub；不在 CI 里执行）。
 - GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上执行同样的检查。
